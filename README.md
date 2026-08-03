@@ -47,6 +47,7 @@ adjust the owning home directory during deployment and verify the result with
 - [Architecture](docs/ARCHITECTURE.md)
 - [Protocol v1 draft](docs/PROTOCOL-V1.md)
 - [Security and privacy](docs/SECURITY.md)
+- [Version updates and rollback](docs/UPDATES.md)
 - [Repository boundary decision](docs/ADR-0001-SEPARATE-REPOSITORY.md)
 
 ## Non-goals

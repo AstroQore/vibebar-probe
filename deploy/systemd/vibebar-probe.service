@@ -40,8 +40,11 @@ RestrictSUIDSGID=true
 RestrictNamespaces=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
-SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources
+# SQLite may call fchown while creating its WAL. Keep the positive
+# @system-service allow-list and add only that syscall; @resources remains
+# denied. A blanket @privileged deny would override this narrow exception.
+SystemCallFilter=@system-service fchown
+SystemCallFilter=~@resources
 UMask=0077
 
 BindReadOnlyPaths=-/root/.codex/sessions
