@@ -1,0 +1,89 @@
+# AGENTS.md — VibeBar Probe
+
+This repository contains the cross-platform, non-AI usage collector for Vibe
+Bar. This file is the source of truth for future coding agents.
+
+## Invariants
+
+1. The probe never calls an AI model or provider chat/completions endpoint.
+2. Raw prompts, responses, thinking blocks, tool payloads, working directory
+   names, account emails, provider credentials, cookies, OAuth tokens, and raw
+   session identifiers never leave the observed machine.
+3. Parsers use an explicit path and field allowlist. They do not recursively
+   inspect a home directory looking for useful data.
+4. Session logs and provider-owned files are read-only inputs. Probe state is
+   written only below the configured state directory.
+5. The relay is not trusted with plaintext usage. It receives opaque,
+   authenticated, end-to-end encrypted batches.
+6. Costs are calculated by Vibe Bar from normalized token facts and its current
+   pricing table. The probe does not make historical USD values authoritative.
+7. Account-wide quota and per-machine token activity remain separate concepts.
+
+## Repository boundary
+
+- This repository owns the Python probe service, parser fixtures, enrollment
+  client, local ledger/outbox, packaging, and protocol conformance tests.
+- `AstroQore/vibe-bar` owns the macOS pairing UI, remote ledger import,
+  aggregation, source filtering, and presentation.
+- A hosted relay should live in its own deployment repository. This repository
+  may contain a protocol-conformance fake relay for tests, not production
+  infrastructure.
+
+## Implementation shape
+
+- Python 3.10+ with only `cryptography` as a third-party runtime dependency.
+- `scanner.py`: normalized facts, allowlisted parsers, and source generations.
+- `state.py`: SQLite fact ledger and durable encrypted outbox.
+- `crypto.py` / `transport.py`: protocol framing and outbound HTTPS upload.
+- `cli.py`: identity initialization, one-shot collection, and daemon entry point.
+- No shelling out to the provider CLIs during normal collection.
+
+## Source allowlist
+
+Initial parsers may read only the configured equivalents of:
+
+- Codex: `.codex/sessions/**/*.jsonl` and
+  `.codex/archived_sessions/**/*.jsonl`.
+- Claude Code: `.claude/projects/**/*.jsonl` and
+  `.config/claude/projects/**/*.jsonl`.
+- AntiGravity CLI: `.gemini/antigravity-cli/conversations/*.db` (plus the
+  already documented IDE/legacy conversation roots when enabled).
+- Grok CLI: `.grok/sessions/**/updates.jsonl`, with documented sibling metadata
+  used only for model attribution.
+
+Never add auth files or broad config directories to this list. Codex service
+tier should be an explicit probe setting instead of reading an entire config
+file that may contain unrelated secrets.
+
+## Public-repository rules
+
+- Use synthetic fixtures only. No real hostnames, IPs, usernames, home paths,
+  emails, organization IDs, session IDs, tokens, or transcript fragments.
+- Fixture paths use `/home/example` or `/Users/example`.
+- Do not commit captures copied from a real machine, even after casual manual
+  redaction. Reconstruct the minimum synthetic structure instead.
+- The repository license is not chosen yet. Do not publish or add a license
+  without AQ's explicit decision.
+
+## Git workflow
+
+- Branch names use conventional prefixes such as `feat/`, `fix/`, `docs/`,
+  `test/`, or `refactor/`.
+- All changes happen in a dedicated worktree below
+  `.codex/worktrees/<prefix>+<topic>`.
+- Do not push or create a remote repository unless AQ explicitly asks.
+- Commits created by Codex include
+  `Co-Authored-By: Codex <noreply@openai.com>`.
+
+## Required proof before the first deploy
+
+- Parser parity tests against synthetic fixtures shared with Vibe Bar.
+- Payload allowlist test proving transcript strings and credential-shaped
+  values cannot be serialized.
+- Replay, duplicate upload, file truncation, rotation, and 24-hour offline
+  recovery tests.
+- Cross-language protocol vectors consumed by both Python and Swift.
+- systemd sandbox verification showing only the explicit source mounts and
+  the probe state directory are accessible.
+- A readback proving the relay holds ciphertext only and Vibe Bar totals are
+  the sum of deduplicated local and selected remote sources.

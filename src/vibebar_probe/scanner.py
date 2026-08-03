@@ -1,0 +1,577 @@
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable
+from urllib.parse import quote
+
+from .canonical import b64url, timestamp
+from .config import ProbeConfig
+from .models import ScanResult, SourceObservation, UsageFact
+
+
+GenerationResolver = Callable[[SourceObservation], int]
+MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024
+
+
+class ParserError(ValueError):
+    pass
+
+
+def opaque_key(secret: bytes, kind: str, *parts: object) -> str:
+    message = kind.encode("ascii") + b"\x00" + b"\x00".join(
+        str(part).encode("utf-8") for part in parts
+    )
+    return b64url(hmac.new(secret, message, hashlib.sha256).digest())
+
+
+def _int(value: object) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    if isinstance(value, str):
+        try:
+            return max(0, int(float(value)))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _date(value: object, fallback: float) -> str:
+    if isinstance(value, str):
+        try:
+            normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+            parsed = datetime.fromisoformat(normalized)
+            if parsed.tzinfo is not None:
+                return timestamp(parsed)
+        except ValueError:
+            pass
+    return timestamp(fallback)
+
+
+def _jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
+    """Yield only newline-terminated JSON objects with their byte offsets."""
+    try:
+        with path.open("rb") as handle:
+            offset = 0
+            while True:
+                line = handle.readline(MAX_JSONL_LINE_BYTES + 1)
+                if not line:
+                    break
+                next_offset = offset + len(line)
+                if len(line) > MAX_JSONL_LINE_BYTES:
+                    while line and not line.endswith(b"\n"):
+                        line = handle.readline(MAX_JSONL_LINE_BYTES + 1)
+                        next_offset += len(line)
+                    raise ParserError("oversized JSONL record")
+                if not line.endswith(b"\n"):
+                    break
+                try:
+                    value = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as error:
+                    raise ParserError("malformed JSONL record") from error
+                if isinstance(value, dict):
+                    yield offset, value
+                offset = next_offset
+    except OSError:
+        return
+
+
+def _regular_files(root: Path, name: str | None = None, suffix: str | None = None) -> list[Path]:
+    if not root.is_dir():
+        return []
+    resolved_root = root.resolve()
+    found: list[Path] = []
+    try:
+        candidates = root.rglob(name or ("*" + suffix if suffix else "*"))
+        for path in candidates:
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                resolved = path.resolve()
+                if not resolved.is_relative_to(resolved_root):
+                    continue
+                if len(resolved.relative_to(resolved_root).parts) > 32:
+                    continue
+                if suffix and path.suffix != suffix:
+                    continue
+                found.append(path)
+            except OSError:
+                continue
+    except OSError:
+        return []
+    return sorted(set(found))
+
+
+def _observation(tool: str, path: Path, secret: bytes) -> SourceObservation:
+    stat = path.stat()
+    return SourceObservation(
+        tool=tool,
+        path=str(path),
+        source_key=opaque_key(secret, "source", tool, str(path.resolve())),
+        file_identity=f"{stat.st_dev}:{stat.st_ino}",
+        size=stat.st_size,
+    )
+
+
+@dataclass(frozen=True)
+class _ClaudeCandidate:
+    fact: UsageFact
+    sidechain: bool
+    subagent: bool
+    source_key: str
+
+
+class UsageScanner:
+    def __init__(
+        self,
+        config: ProbeConfig,
+        identifier_secret: bytes,
+        generation: GenerationResolver,
+    ) -> None:
+        self.config = config
+        self.secret = identifier_secret
+        self.generation = generation
+        self.home = Path(config.home_directory).resolve()
+
+    def scan(self, observed_at: datetime | None = None) -> ScanResult:
+        observed = timestamp(observed_at)
+        facts: list[UsageFact] = []
+        sources: list[SourceObservation] = []
+        statuses: dict[str, str] = {}
+        for tool, callback in (
+            ("codex", self._scan_codex),
+            ("claude", self._scan_claude),
+            ("antigravity", self._scan_antigravity),
+            ("grok", self._scan_grok),
+        ):
+            try:
+                tool_facts, tool_sources, status = callback(observed)
+                facts.extend(tool_facts)
+                sources.extend(tool_sources)
+                statuses[tool] = status
+            except (OSError, sqlite3.Error, ValueError, TypeError):
+                statuses[tool] = "error"
+        return ScanResult(tuple(facts), tuple(sources), statuses)
+
+    def _scan_codex(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
+        roots = [self.home / ".codex/sessions", self.home / ".codex/archived_sessions"]
+        files = sorted({path for root in roots for path in _regular_files(root, suffix=".jsonl")})
+        facts: list[UsageFact] = []
+        sources: list[SourceObservation] = []
+        for path in files:
+            source = _observation("codex", path, self.secret)
+            sources.append(source)
+            generation = self.generation(source)
+            model = "gpt-5"
+            running = (0, 0, 0)
+            previous: tuple[int, int, int] | None = None
+            mtime = path.stat().st_mtime
+            for offset, obj in _jsonl(path):
+                payload = obj.get("payload")
+                if isinstance(payload, dict):
+                    if isinstance(payload.get("model"), str):
+                        model = payload["model"]
+                    info_model = payload.get("info")
+                    if isinstance(info_model, dict):
+                        candidate = info_model.get("model") or info_model.get("model_name")
+                        if isinstance(candidate, str):
+                            model = candidate
+                if isinstance(obj.get("model"), str):
+                    model = obj["model"]
+                if obj.get("type") != "event_msg" or not isinstance(payload, dict):
+                    continue
+                if payload.get("type") != "token_count" or not isinstance(payload.get("info"), dict):
+                    continue
+                info = payload["info"]
+                total = info.get("total_token_usage")
+                if isinstance(total, dict):
+                    running = (
+                        _int(total.get("input_tokens")),
+                        _int(total.get("cached_input_tokens", total.get("cache_read_input_tokens"))),
+                        _int(total.get("output_tokens")),
+                    )
+                else:
+                    last = info.get("last_token_usage")
+                    if not isinstance(last, dict):
+                        continue
+                    running = (
+                        running[0] + _int(last.get("input_tokens")),
+                        running[1] + _int(last.get("cached_input_tokens", last.get("cache_read_input_tokens"))),
+                        running[2] + _int(last.get("output_tokens")),
+                    )
+                if previous is None:
+                    delta = running
+                elif any(running[index] < previous[index] for index in range(3)):
+                    delta = running
+                else:
+                    delta = tuple(max(0, running[index] - previous[index]) for index in range(3))
+                previous = running
+                if not any(delta):
+                    continue
+                event_key = opaque_key(self.secret, "event", source.source_key, generation, offset)
+                facts.append(
+                    UsageFact(
+                        source.source_key,
+                        generation,
+                        event_key,
+                        "codex",
+                        _date(obj.get("timestamp"), mtime),
+                        observed,
+                        model,
+                        input_tokens=max(0, delta[0] - delta[1]),
+                        output_tokens=delta[2],
+                        cache_read_tokens=delta[1],
+                        service_tier=self.config.codex_service_tier,
+                        accounting="cumulative_delta",
+                    )
+                )
+        return facts, sources, "ok" if files else "absent"
+
+    def _scan_claude(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
+        roots = [self.home / ".claude/projects", self.home / ".config/claude/projects"]
+        files = sorted({path for root in roots for path in _regular_files(root, suffix=".jsonl")})
+        sources: list[SourceObservation] = []
+        winners: dict[str, _ClaudeCandidate] = {}
+        for path in files:
+            source = _observation("claude", path, self.secret)
+            sources.append(source)
+            generation = self.generation(source)
+            mtime = path.stat().st_mtime
+            for offset, obj in _jsonl(path):
+                message = obj.get("message")
+                if obj.get("type") != "assistant" or not isinstance(message, dict):
+                    continue
+                usage = message.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                input_tokens = _int(usage.get("input_tokens"))
+                cache_read = _int(usage.get("cache_read_input_tokens"))
+                cache_create = _int(usage.get("cache_creation_input_tokens"))
+                output_tokens = _int(usage.get("output_tokens"))
+                if not any((input_tokens, cache_read, cache_create, output_tokens)):
+                    continue
+                message_id = message.get("id")
+                request_id = obj.get("requestId")
+                session_id = (
+                    obj.get("sessionId")
+                    or obj.get("session_id")
+                    or (obj.get("metadata") or {}).get("sessionId")
+                    or (message.get("metadata") or {}).get("sessionId")
+                )
+                if all(isinstance(value, str) and value for value in (session_id, message_id, request_id)):
+                    event_key = opaque_key(
+                        self.secret, "claude-event", session_id, message_id, request_id
+                    )
+                else:
+                    event_key = opaque_key(
+                        self.secret, "event", source.source_key, generation, offset
+                    )
+                tier = usage.get("speed") or usage.get("service_tier")
+                fact = UsageFact(
+                    source.source_key,
+                    generation,
+                    event_key,
+                    "claude",
+                    _date(obj.get("timestamp"), mtime),
+                    observed,
+                    message.get("model") if isinstance(message.get("model"), str) else "claude-sonnet-4-5",
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cache_read_tokens=cache_read,
+                    cache_creation_tokens=cache_create,
+                    service_tier=tier if isinstance(tier, str) else None,
+                    accounting="exact",
+                )
+                candidate = _ClaudeCandidate(
+                    fact=fact,
+                    sidechain=bool(obj.get("isSidechain")),
+                    subagent="/subagents/" in str(path),
+                    source_key=source.source_key,
+                )
+                existing = winners.get(event_key)
+                if existing is None or self._claude_wins(candidate, existing):
+                    winners[event_key] = candidate
+        return [winners[key].fact for key in sorted(winners)], sources, "ok" if files else "absent"
+
+    @staticmethod
+    def _claude_wins(candidate: _ClaudeCandidate, existing: _ClaudeCandidate) -> bool:
+        if candidate.sidechain != existing.sidechain:
+            return not candidate.sidechain
+        if candidate.subagent != existing.subagent:
+            return not candidate.subagent
+        return candidate.source_key < existing.source_key
+
+    def _scan_grok(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
+        root = self.home / ".grok/sessions"
+        candidates = _regular_files(root, name="updates.jsonl")
+        updates_parents = {path.parent for path in candidates}
+        candidates += [
+            path
+            for path in _regular_files(root, name="events.jsonl")
+            if path.parent not in updates_parents
+        ]
+        files = sorted(set(candidates))
+        facts: list[UsageFact] = []
+        sources: list[SourceObservation] = []
+        for path in files:
+            source = _observation("grok", path, self.secret)
+            sources.append(source)
+            generation = self.generation(source)
+            fallback_model = self._grok_session_model(path.parent) or "grok-build"
+            timeline = self._grok_timeline(path.parent)
+            snapshots: list[tuple[float, int, int, str]] = []
+            mtime = path.stat().st_mtime
+            for offset, obj in _jsonl(path):
+                params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
+                meta = obj.get("_meta") if isinstance(obj.get("_meta"), dict) else params.get("_meta")
+                if not isinstance(meta, dict) or "totalTokens" not in meta:
+                    continue
+                total = _int(meta.get("totalTokens"))
+                raw_ms = meta.get("agentTimestampMs")
+                try:
+                    epoch = float(raw_ms) / 1000 if raw_ms is not None else mtime
+                except (TypeError, ValueError):
+                    epoch = mtime
+                direct_model = meta.get("model_id") or meta.get("modelId") or obj.get("model_id") or obj.get("modelId")
+                model = str(direct_model) if isinstance(direct_model, str) and direct_model else self._grok_model_at(epoch, timeline, fallback_model)
+                snapshots.append((epoch, offset, total, model))
+            previous: int | None = None
+            for epoch, offset, total, model in sorted(snapshots):
+                delta = total if previous is None or total < previous else total - previous
+                previous = total
+                if delta <= 0:
+                    continue
+                facts.append(
+                    UsageFact(
+                        source.source_key,
+                        generation,
+                        opaque_key(self.secret, "event", source.source_key, generation, offset),
+                        "grok",
+                        timestamp(epoch),
+                        observed,
+                        model,
+                        total_only_tokens=delta,
+                        accounting="total_only_estimate",
+                    )
+                )
+        return facts, sources, "ok" if files else "absent"
+
+    def _grok_timeline(self, directory: Path) -> list[tuple[float, str]]:
+        path = directory / "events.jsonl"
+        if not path.is_file() or path.is_symlink():
+            return []
+        changes: list[tuple[float, str]] = []
+        for _, obj in _jsonl(path):
+            model = obj.get("model_id") or obj.get("modelId") or obj.get("current_model_id") or obj.get("currentModelId")
+            if not isinstance(model, str) or not model:
+                continue
+            raw_date = obj.get("ts") or obj.get("timestamp") or obj.get("createdAt")
+            try:
+                if isinstance(raw_date, (int, float)):
+                    epoch = float(raw_date) / (1000 if float(raw_date) > 10_000_000_000 else 1)
+                elif isinstance(raw_date, str):
+                    epoch = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).timestamp()
+                else:
+                    continue
+                changes.append((epoch, model))
+            except ValueError:
+                continue
+        return sorted(changes)
+
+    @staticmethod
+    def _grok_model_at(epoch: float, timeline: list[tuple[float, str]], fallback: str) -> str:
+        current = None
+        for changed_at, model in timeline:
+            if changed_at <= epoch:
+                current = model
+            else:
+                break
+        return current or (timeline[0][1] if timeline else fallback)
+
+    @staticmethod
+    def _grok_session_model(directory: Path) -> str | None:
+        for filename, keys in (
+            ("summary.json", ("current_model_id", "currentModelId", "model_id", "modelId")),
+            ("signals.json", ("primaryModelId", "primary_model_id", "current_model_id", "currentModelId")),
+        ):
+            path = directory / filename
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(value, dict):
+                continue
+            for key in keys:
+                if isinstance(value.get(key), str) and value[key]:
+                    return value[key]
+            models = value.get("modelsUsed")
+            if isinstance(models, list):
+                for model in models:
+                    if isinstance(model, str) and model:
+                        return model
+        return None
+
+    def _scan_antigravity(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
+        roots = [
+            self.home / ".gemini/antigravity/conversations",
+            self.home / ".gemini/antigravity-cli/conversations",
+            self.home / ".gemini/antigravity-ide/conversations",
+        ]
+        files = sorted({path for root in roots for path in _regular_files(root, suffix=".db")})
+        pb_exists = any(_regular_files(root, suffix=".pb") for root in roots)
+        facts: list[UsageFact] = []
+        sources: list[SourceObservation] = []
+        for path in files:
+            source = _observation("antigravity", path, self.secret)
+            sources.append(source)
+            generation = self.generation(source)
+            previous_cache = 0
+            uri = f"file:{quote(str(path.resolve()), safe='/')}?mode=ro"
+            connection = sqlite3.connect(uri, uri=True)
+            try:
+                connection.execute("PRAGMA query_only=ON")
+                rows = connection.execute("SELECT idx, data FROM gen_metadata ORDER BY idx").fetchall()
+            finally:
+                connection.close()
+            for row_index, blob in rows:
+                decoded = _decode_antigravity_turn(bytes(blob))
+                if decoded is None:
+                    continue
+                cache_read = (
+                    decoded["cache"]
+                    if decoded["cache"] < previous_cache
+                    else decoded["cache"] - previous_cache
+                )
+                previous_cache = decoded["cache"]
+                if not any((decoded["input"], decoded["output"], cache_read, decoded["reasoning"], decoded["tool"])):
+                    continue
+                native = decoded["request_id"] or row_index
+                facts.append(
+                    UsageFact(
+                        source.source_key,
+                        generation,
+                        opaque_key(self.secret, "antigravity-event", source.source_key, generation, native),
+                        "antigravity",
+                        timestamp(decoded["epoch"]),
+                        observed,
+                        decoded["model"] or "antigravity-default",
+                        input_tokens=decoded["input"],
+                        output_tokens=decoded["output"],
+                        cache_read_tokens=cache_read,
+                        reasoning_tokens=decoded["reasoning"],
+                        tool_tokens=decoded["tool"],
+                        accounting="exact",
+                        parser_version=2,
+                    )
+                )
+        status = "ok" if files else ("unsupported" if pb_exists else "absent")
+        return facts, sources, status
+
+
+def _read_varint(data: bytes, index: int) -> tuple[int, int] | None:
+    value = 0
+    shift = 0
+    while index < len(data) and shift < 64:
+        byte = data[index]
+        index += 1
+        value |= (byte & 0x7F) << shift
+        if byte & 0x80 == 0:
+            return value, index
+        shift += 7
+    return None
+
+
+def _fields(data: bytes, field_number: int, wire_type: int) -> list[bytes | int]:
+    values: list[bytes | int] = []
+    index = 0
+    while index < len(data):
+        tag = _read_varint(data, index)
+        if tag is None or tag[0] == 0:
+            break
+        key, index = tag
+        number, wire = key >> 3, key & 7
+        if wire == 0:
+            decoded = _read_varint(data, index)
+            if decoded is None:
+                break
+            value, index = decoded
+            if number == field_number and wire == wire_type:
+                values.append(value)
+        elif wire == 1:
+            if index + 8 > len(data):
+                break
+            index += 8
+        elif wire == 2:
+            decoded = _read_varint(data, index)
+            if decoded is None:
+                break
+            length, index = decoded
+            end = index + length
+            if end > len(data):
+                break
+            if number == field_number and wire == wire_type:
+                values.append(data[index:end])
+            index = end
+        elif wire == 5:
+            if index + 4 > len(data):
+                break
+            index += 4
+        else:
+            break
+    return values
+
+
+def _message(data: bytes, number: int) -> bytes:
+    values = _fields(data, number, 2)
+    return values[0] if values and isinstance(values[0], bytes) else b""
+
+
+def _varint(data: bytes, number: int) -> int:
+    values = _fields(data, number, 0)
+    return int(values[0]) if values and isinstance(values[0], int) else 0
+
+
+def _string(data: bytes, number: int) -> str | None:
+    payload = _message(data, number)
+    try:
+        value = payload.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    return value or None
+
+
+def _metadata(data: bytes, number: int, wanted: str) -> str | None:
+    for raw in _fields(data, number, 2):
+        if isinstance(raw, bytes) and _string(raw, 1) == wanted:
+            return _string(raw, 2)
+    return None
+
+
+def _decode_antigravity_turn(blob: bytes) -> dict[str, Any] | None:
+    outer = _message(blob, 1)
+    if not outer:
+        return None
+    usage = _message(outer, 4)
+    time_block = _message(_message(outer, 9), 4)
+    seconds = _varint(time_block, 1)
+    if seconds <= 0:
+        return None
+    nanos = _varint(time_block, 2)
+    return {
+        "input": _varint(usage, 2),
+        "output": _varint(usage, 3),
+        "cache": _varint(usage, 5),
+        "reasoning": _varint(usage, 9),
+        "tool": _varint(usage, 10),
+        "request_id": _string(usage, 11),
+        "epoch": seconds + nanos / 1_000_000_000,
+        "model": _string(outer, 21) or _metadata(outer, 20, "model_enum") or _string(outer, 19),
+    }

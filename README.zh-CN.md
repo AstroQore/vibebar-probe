@@ -1,0 +1,44 @@
+# VibeBar Probe
+
+`vibebar-probe` 是 [Vibe Bar](https://github.com/AstroQore/vibe-bar) 的远端探针。
+它是普通守护进程，不是 AI agent：在产生 CLI 日志的机器上解析 token 元数据，
+只向 Vibe Bar 主机回报经过规范化、去内容化并加密的用量事实。
+
+> 当前状态：Linux 薄切片已经实现本地解析、SQLite 事实账本、持久化密文
+> outbox 和只出站 Relay 上传；尚未部署到生产环境。
+
+## 产品边界
+
+- Vibe Bar 继续保持纯 Swift/macOS 菜单栏应用。
+- VibeBar Probe 是独立的跨平台守护进程，第一阶段面向 systemd Linux。
+- 可选 relay 只暂存端到端加密批次，使服务器和 Mac 不必同时在线。
+- Provider 凭据、提示词、回复、工作目录、邮箱和原始会话日志永不离开被采集机器。
+
+第一批数据源为 Codex CLI、Claude Code、AntiGravity CLI（`agy`）和 Grok CLI。
+
+## 本地测试
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -e .
+PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
+```
+
+守护进程不开放入站端口。`vibebar-probe init-identity` 创建 mode-0600 的
+P-256 身份；`run-once` 执行一次扫描/上传，`run` 持续重试持久化 outbox。
+
+## 设计文档
+
+- [架构](docs/ARCHITECTURE.md)
+- [v1 协议草案](docs/PROTOCOL-V1.md)
+- [安全与隐私](docs/SECURITY.md)
+- [独立仓库决策](docs/ADR-0001-SEPARATE-REPOSITORY.md)
+
+## 明确不做
+
+- 探针不是 AI agent，绝不调用模型。
+- 不上传、复制或复用 provider 凭据。
+- 不把单机 token 活动误称为账号级订阅额度用量。
+- 不在被采集机器上暴露 SSH 或入站 HTTP 端口。
+
+项目许可证与公开发布方式留待初版设计批准后决定。
