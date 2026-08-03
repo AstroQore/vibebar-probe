@@ -27,6 +27,22 @@ PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
 守护进程不开放入站端口。`vibebar-probe init-identity` 创建 mode-0600 的
 P-256 身份；`run-once` 执行一次扫描/上传，`run` 持续重试持久化 outbox。
 
+## 纳管
+
+工作区管理员在 Vibe Bar 控制台签发一次性纳管码，然后在被采集机器上执行：
+
+```sh
+vibebar-probe enroll --code VB-XXXXX-XXXXX \
+  --control-url https://control.example.invalid \
+  --alias "Example build server"
+```
+
+`enroll` 在身份文件缺失时先创建身份，用纳管码换取设备凭据，随后写出
+`credential.json`（mode 0600，与 `--config` 指定的配置同目录）和配置文件
+（mode 0644）。未加 `--force` 时拒绝覆盖已有文件；打印的 JSON 摘要不含
+relay bearer token。除非设置 `VIBEBAR_PROBE_ALLOW_HTTP=1` 做本地测试，
+`--control-url` 必须是 HTTPS；工作区必须已有活跃 Core 才能纳管探针。
+
 ## 设计文档
 
 - [架构](docs/ARCHITECTURE.md)

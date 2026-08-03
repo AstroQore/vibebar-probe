@@ -4,10 +4,12 @@ import argparse
 import json
 import os
 import signal
+import sys
 import time
 
 from .canonical import timestamp
 from .config import ProbeConfig, load_config
+from .enroll import EnrollError, enroll_device
 from .identity import create_identity, load_identity
 from .scanner import UsageScanner
 from .state import ProbeState
@@ -26,6 +28,16 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--state", default=os.environ.get("VIBEBAR_PROBE_STATE", DEFAULT_STATE))
     commands = result.add_subparsers(dest="command", required=True)
     commands.add_parser("init-identity")
+    enroll = commands.add_parser("enroll", help="Consume a one-time enrollment code")
+    enroll.add_argument("--code", required=True, help="One-time enrollment code, VB-XXXXX-XXXXX")
+    enroll.add_argument("--control-url", required=True, help="Control API origin, HTTPS only")
+    enroll.add_argument("--alias", help="Device name to show in Vibe Bar (default: hostname)")
+    enroll.add_argument("--home-directory", help="Home directory to observe (default: this user's)")
+    enroll.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace an existing configuration and credential file",
+    )
     commands.add_parser("run-once")
     commands.add_parser("run")
     commands.add_parser("status")
@@ -73,6 +85,22 @@ def main() -> None:
                 sort_keys=True,
             )
         )
+        return
+    if args.command == "enroll":
+        try:
+            summary = enroll_device(
+                code=args.code,
+                control_url=args.control_url,
+                config_path=args.config,
+                identity_path=args.identity,
+                alias=args.alias,
+                home_directory=args.home_directory,
+                force=args.force,
+            )
+        except EnrollError as error:
+            print(f"enroll failed: {error}", file=sys.stderr)
+            raise SystemExit(1) from None
+        print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
         return
     if args.command == "status":
         state = ProbeState(args.state)
