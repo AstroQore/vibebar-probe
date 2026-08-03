@@ -54,12 +54,13 @@ vibebar-probe enroll --code VB-XXXXX-XXXXX \
 ```
 
 `enroll` creates the identity file when it is missing, exchanges the code for a
-device credential, then writes `credential.json` (mode 0600, beside the
-configuration named by `--config`) and the configuration itself (mode 0644).
-It refuses to replace existing files unless `--force` is passed, and prints a
-JSON summary that never contains the relay bearer token. `--control-url` must
-be HTTPS unless `VIBEBAR_PROBE_ALLOW_HTTP=1` is set for local testing, and the
-workspace needs an active Core before a probe can enroll.
+device credential, then writes `credential.json` and the configuration itself
+(both mode 0600, beside the path named by `--config`). It refuses to replace
+existing files unless `--force` is passed, and prints a JSON summary that never
+contains the relay bearer token. `--control-url` must be HTTPS; a plain
+`http://` origin is accepted only when it points at a loopback host
+(`127.0.0.0/8`, `::1`, or `localhost`) for local testing, and the workspace
+needs an active Core before a probe can enroll.
 
 ## Design documents
 

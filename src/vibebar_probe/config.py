@@ -1,13 +1,33 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import os
 import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
+
+
+def is_loopback_host(hostname: str) -> bool:
+    """Return True for a loopback literal: 127.0.0.0/8, ::1, or "localhost"."""
+    host = hostname.strip("[]")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def permits_scheme(parsed: SplitResult) -> bool:
+    """Allow https everywhere; allow http only to a loopback host."""
+    if parsed.scheme == "https":
+        return True
+    hostname = parsed.hostname
+    return parsed.scheme == "http" and hostname is not None and is_loopback_host(hostname)
 
 
 @dataclass(frozen=True)
@@ -53,9 +73,8 @@ def load_config(path: str) -> ProbeConfig:
         raise ValueError("credential scope does not match probe configuration")
     relay_url = str(raw["relay_url"]).rstrip("/")
     parsed = urlsplit(relay_url)
-    allow_http = os.environ.get("VIBEBAR_PROBE_ALLOW_HTTP") == "1"
-    if parsed.scheme != "https" and not (allow_http and parsed.scheme == "http"):
-        raise ValueError("relay_url must use HTTPS")
+    if not permits_scheme(parsed):
+        raise ValueError("relay_url must use HTTPS (http:// is allowed only for a loopback host)")
     if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError("relay_url must be an origin without credentials, query, or fragment")
     if parsed.path not in ("", "/"):
