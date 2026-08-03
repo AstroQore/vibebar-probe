@@ -44,6 +44,32 @@ relay bearer token。`--control-url` 必须是 HTTPS；仅当 `http://` 指向�
 主机（`127.0.0.0/8`、`::1` 或 `localhost`）时才允许用于本地测试；工作区
 必须已有活跃 Core 才能纳管探针。
 
+## 多工作区
+
+一台机器可以同时加入多个工作区。每个 `--profile` 都是一次独立纳管，拥有各自的
+身份密钥、配置、凭据、事实账本、outbox 和 systemd 实例，不同工作区看到的探针身份
+互不相同。
+
+```sh
+vibebar-probe enroll --profile team2 \
+  --code VB-XXXXX-XXXXX \
+  --control-url https://control.example.invalid
+sudo systemctl enable --now vibebar-probe@team2
+```
+
+profile 名称为 1 到 32 个 `[a-z0-9-]` 字符，对应
+`/etc/vibebar-probe/profiles/<name>/config.json`、
+`/var/lib/vibebar-probe/profiles/<name>/identity.json` 和
+`/var/lib/vibebar-probe/profiles/<name>/probe.sqlite3`。显式传入的
+`--config`、`--identity`、`--state`，以及 `VIBEBAR_PROBE_CONFIG`、
+`VIBEBAR_PROBE_IDENTITY`、`VIBEBAR_PROBE_STATE` 环境变量，优先级仍高于
+profile 推导。
+
+默认 profile 就是原来的 `vibebar-probe` 服务，仍使用
+`/etc/vibebar-probe/config.json` 布局，行为不变；
+`deploy/systemd/vibebar-probe@.service` 是给具名 profile 用的模板单元，
+沿用同样的加固配置，并共享 `vibebar-probe` 状态与配置目录。
+
 ## 设计文档
 
 - [架构](docs/ARCHITECTURE.md)

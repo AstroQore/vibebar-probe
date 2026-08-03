@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import os
@@ -19,11 +20,19 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from vibebar_probe.canonical import canonical_json
+from vibebar_probe.cli import main, parse_arguments
 from vibebar_probe.config import ProbeConfig, load_config
 from vibebar_probe.crypto import decrypt_ingest_for_test, encrypt_ingest
 from vibebar_probe.enroll import EnrollClient, EnrollError, enroll_device, secure_origin
 from vibebar_probe.identity import create_identity, load_identity
 from vibebar_probe.models import SourceObservation, UsageFact
+from vibebar_probe.profile import (
+    DEFAULT_CONFIG,
+    DEFAULT_IDENTITY,
+    DEFAULT_STATE,
+    ProfileError,
+    validate_profile,
+)
 from vibebar_probe.scanner import UsageScanner, _jsonl, _regular_files
 from vibebar_probe.state import MAX_ENVELOPE_BYTES, ProbeState
 from vibebar_probe.transport import RelayClient
@@ -708,6 +717,256 @@ class EnrollTests(unittest.TestCase):
                     identity_path=str(self.identity_path),
                     client=client,
                 )
+
+
+class ProfileTests(unittest.TestCase):
+    CONTROL_URL = "https://control.example.invalid"
+    RELAY_URL = "https://relay.example.invalid"
+    PROFILE = "team2"
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.config_root = self.root / "etc" / "vibebar-probe"
+        self.state_root = self.root / "var" / "lib" / "vibebar-probe"
+        self.config_path = self.config_root / "profiles" / self.PROFILE / "config.json"
+        self.credential_path = self.config_path.parent / "credential.json"
+        self.identity_path = self.state_root / "profiles" / self.PROFILE / "identity.json"
+        self.state_path = self.state_root / "profiles" / self.PROFILE / "probe.sqlite3"
+        self.requests: list[dict[str, object]] = []
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def roots(self) -> object:
+        """Point the profile roots at the temporary directory."""
+        return mock.patch.multiple(
+            "vibebar_probe.profile",
+            CONFIG_ROOT=str(self.config_root),
+            STATE_ROOT=str(self.state_root),
+        )
+
+    def parse(self, argv: list[str], **environment: str) -> object:
+        with mock.patch.dict(os.environ, environment, clear=True):
+            return parse_arguments(argv)
+
+    def stub_client(self) -> object:
+        requests = self.requests
+        core_public_key = base64.b64encode(
+            ec.generate_private_key(ec.SECP256R1())
+            .public_key()
+            .public_bytes(
+                serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+            )
+        ).decode("ascii")
+        self.core_public_key = core_public_key
+
+        class StubEnrollClient:
+            def __init__(self, control_url: str, timeout_seconds: int = 30) -> None:
+                self.control_url = control_url
+
+            def consume(self, body: dict[str, object]) -> dict[str, object]:
+                requests.append(body)
+                return {
+                    "workspace_id": WORKSPACE,
+                    "device_id": DEVICE,
+                    "role": "probe",
+                    "relay_url": ProfileTests.RELAY_URL,
+                    "bearer_token": ENROLL_TOKEN,
+                    "core": {
+                        "public_key": core_public_key,
+                        "epoch": 1,
+                        "key_id": "ingest-epoch-1",
+                    },
+                }
+
+        return StubEnrollClient
+
+    def run_cli(self, argv: list[str], client: object | None = None) -> str:
+        stdout = io.StringIO()
+        patches = [
+            self.roots(),
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(sys, "argv", ["vibebar-probe", *argv]),
+            contextlib.redirect_stdout(stdout),
+        ]
+        if client is not None:
+            patches.append(mock.patch("vibebar_probe.enroll.EnrollClient", client))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            main()
+        return stdout.getvalue()
+
+    def test_profile_derives_the_config_identity_and_state_paths(self) -> None:
+        args = self.parse(["--profile", self.PROFILE, "run"])
+        self.assertEqual(args.profile, self.PROFILE)
+        self.assertEqual(args.config, "/etc/vibebar-probe/profiles/team2/config.json")
+        self.assertEqual(args.identity, "/var/lib/vibebar-probe/profiles/team2/identity.json")
+        self.assertEqual(args.state, "/var/lib/vibebar-probe/profiles/team2/probe.sqlite3")
+        self.assertEqual(args.derived_paths, ("config", "identity", "state"))
+
+    def test_profile_is_accepted_before_and_after_the_subcommand(self) -> None:
+        before = self.parse(["--profile", self.PROFILE, "status"])
+        after = self.parse(["status", "--profile", self.PROFILE])
+        self.assertEqual(before.state, after.state)
+        self.assertEqual(after.config, "/etc/vibebar-probe/profiles/team2/config.json")
+
+    def test_without_a_profile_the_single_probe_paths_are_unchanged(self) -> None:
+        args = self.parse(["run"])
+        self.assertIsNone(args.profile)
+        self.assertEqual(args.derived_paths, ())
+        self.assertEqual(args.config, "/etc/vibebar-probe/config.json")
+        self.assertEqual(args.identity, "/var/lib/vibebar-probe/identity.json")
+        self.assertEqual(args.state, "/var/lib/vibebar-probe/probe.sqlite3")
+        self.assertEqual(
+            (DEFAULT_CONFIG, DEFAULT_IDENTITY, DEFAULT_STATE),
+            (args.config, args.identity, args.state),
+        )
+
+    def test_explicit_paths_beat_the_profile_location(self) -> None:
+        args = self.parse(
+            [
+                "--profile",
+                self.PROFILE,
+                "--config",
+                "/example/config.json",
+                "--state",
+                "/example/probe.sqlite3",
+                "run",
+            ]
+        )
+        self.assertEqual(args.config, "/example/config.json")
+        self.assertEqual(args.state, "/example/probe.sqlite3")
+        self.assertEqual(args.identity, "/var/lib/vibebar-probe/profiles/team2/identity.json")
+        self.assertEqual(args.derived_paths, ("identity",))
+
+    def test_environment_paths_beat_the_profile_location(self) -> None:
+        args = self.parse(
+            ["--profile", self.PROFILE, "run"],
+            VIBEBAR_PROBE_CONFIG="/example/config.json",
+            VIBEBAR_PROBE_IDENTITY="/example/identity.json",
+        )
+        self.assertEqual(args.config, "/example/config.json")
+        self.assertEqual(args.identity, "/example/identity.json")
+        self.assertEqual(args.state, "/var/lib/vibebar-probe/profiles/team2/probe.sqlite3")
+        self.assertEqual(args.derived_paths, ("state",))
+
+    def test_an_explicit_path_still_beats_the_environment(self) -> None:
+        args = self.parse(
+            ["--profile", self.PROFILE, "--config", "/example/flag.json", "run"],
+            VIBEBAR_PROBE_CONFIG="/example/environment.json",
+        )
+        self.assertEqual(args.config, "/example/flag.json")
+
+    def test_invalid_profile_names_are_rejected(self) -> None:
+        for name in ("", "Team2", "team 2", "team/2", "team_2", "..", "t" * 33):
+            with self.subTest(name=name):
+                with self.assertRaises(ProfileError):
+                    validate_profile(name)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        self.parse(["--profile", name, "run"])
+        for name in ("t", "team-2", "0", "t" * 32):
+            with self.subTest(name=name):
+                self.assertEqual(validate_profile(name), name)
+
+    def test_enrollment_under_a_profile_writes_into_the_profile_directories(self) -> None:
+        client = self.stub_client()
+        printed = self.run_cli(
+            [
+                "enroll",
+                "--profile",
+                self.PROFILE,
+                "--code",
+                ENROLL_CODE,
+                "--control-url",
+                self.CONTROL_URL,
+                "--alias",
+                "Example build server",
+                "--home-directory",
+                str(self.home),
+            ],
+            client=client,
+        )
+        summary = json.loads(printed)
+        identity = load_identity(str(self.identity_path))
+        self.assertEqual(
+            self.requests,
+            [
+                {
+                    "code": ENROLL_CODE,
+                    "name": "Example build server",
+                    "platform": "macos" if sys.platform == "darwin" else "linux",
+                    "signing_public_key": identity.signing_public_key,
+                }
+            ],
+        )
+        self.assertEqual(summary["config_file"], str(self.config_path))
+        self.assertEqual(summary["credential_file"], str(self.credential_path))
+        self.assertNotIn(ENROLL_TOKEN, printed)
+        self.assertEqual(os.stat(self.config_path.parent).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(self.identity_path.parent).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(self.credential_path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.identity_path).st_mode & 0o777, 0o600)
+        self.assertFalse((self.config_root / "config.json").exists())
+        self.assertFalse((self.state_root / "identity.json").exists())
+
+        config = load_config(str(self.config_path))
+        self.assertEqual(config.workspace_id, WORKSPACE)
+        self.assertEqual(config.device_id, DEVICE)
+        self.assertEqual(config.relay_url, self.RELAY_URL)
+        self.assertEqual(config.bearer_token, ENROLL_TOKEN)
+        self.assertEqual(config.alias, "Example build server")
+        self.assertEqual(config.home_directory, str(self.home))
+        self.assertEqual(base64.b64encode(config.core_public_key).decode(), self.core_public_key)
+
+    def test_a_second_profile_gets_its_own_identity_key(self) -> None:
+        client = self.stub_client()
+        for name in (self.PROFILE, "team3"):
+            self.run_cli(
+                [
+                    "enroll",
+                    "--profile",
+                    name,
+                    "--code",
+                    ENROLL_CODE,
+                    "--control-url",
+                    self.CONTROL_URL,
+                    "--alias",
+                    "Example build server",
+                    "--home-directory",
+                    str(self.home),
+                ],
+                client=client,
+            )
+        other_identity = self.state_root / "profiles" / "team3" / "identity.json"
+        self.assertNotEqual(
+            load_identity(str(self.identity_path)).signing_public_key,
+            load_identity(str(other_identity)).signing_public_key,
+        )
+        self.assertNotEqual(
+            self.requests[0]["signing_public_key"], self.requests[1]["signing_public_key"]
+        )
+
+    def test_status_uses_the_profile_state_database(self) -> None:
+        printed = self.run_cli(["--profile", self.PROFILE, "status"])
+        self.assertEqual(json.loads(printed)["outbox_pending"], 0)
+        self.assertTrue(self.state_path.exists())
+        self.assertEqual(os.stat(self.state_path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.state_path.parent).st_mode & 0o777, 0o700)
+        self.assertFalse((self.state_root / "probe.sqlite3").exists())
+
+    def test_init_identity_writes_only_the_profile_identity(self) -> None:
+        printed = self.run_cli(["init-identity", "--profile", self.PROFILE])
+        self.assertEqual(
+            json.loads(printed)["signing_public_key"],
+            load_identity(str(self.identity_path)).signing_public_key,
+        )
+        self.assertEqual(os.stat(self.identity_path.parent).st_mode & 0o777, 0o700)
+        self.assertFalse((self.state_root / "identity.json").exists())
 
 
 if __name__ == "__main__":

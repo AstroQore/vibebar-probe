@@ -62,6 +62,34 @@ contains the relay bearer token. `--control-url` must be HTTPS; a plain
 (`127.0.0.0/8`, `::1`, or `localhost`) for local testing, and the workspace
 needs an active Core before a probe can enroll.
 
+## Multiple workspaces
+
+One machine can join several workspaces at once. Each `--profile` is an
+independent enrollment with its own identity key, configuration, credential,
+fact ledger, outbox, and systemd instance, so two workspaces never see the same
+probe identity.
+
+```sh
+vibebar-probe enroll --profile team2 \
+  --code VB-XXXXX-XXXXX \
+  --control-url https://control.example.invalid
+sudo systemctl enable --now vibebar-probe@team2
+```
+
+A profile name is 1 to 32 characters of `[a-z0-9-]` and resolves to
+`/etc/vibebar-probe/profiles/<name>/config.json`,
+`/var/lib/vibebar-probe/profiles/<name>/identity.json`, and
+`/var/lib/vibebar-probe/profiles/<name>/probe.sqlite3`. `--config`,
+`--identity`, and `--state` still win when they are passed explicitly or come
+from `VIBEBAR_PROBE_CONFIG`, `VIBEBAR_PROBE_IDENTITY`, or
+`VIBEBAR_PROBE_STATE`.
+
+The default profile is the bare `vibebar-probe` service with the original
+`/etc/vibebar-probe/config.json` layout, unchanged.
+`deploy/systemd/vibebar-probe@.service` is the matching template unit for named
+profiles; it repeats the same hardening and keeps the shared
+`vibebar-probe` state and configuration directories.
+
 ## Design documents
 
 - [Architecture](docs/ARCHITECTURE.md)
