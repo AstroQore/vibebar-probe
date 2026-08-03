@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -17,8 +19,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from vibebar_probe.canonical import canonical_json
-from vibebar_probe.config import ProbeConfig
+from vibebar_probe.config import ProbeConfig, load_config
 from vibebar_probe.crypto import decrypt_ingest_for_test, encrypt_ingest
+from vibebar_probe.enroll import EnrollClient, EnrollError, enroll_device
 from vibebar_probe.identity import create_identity, load_identity
 from vibebar_probe.models import SourceObservation, UsageFact
 from vibebar_probe.scanner import UsageScanner
@@ -28,6 +31,8 @@ from vibebar_probe.transport import RelayClient
 
 WORKSPACE = "11111111-1111-4111-8111-111111111111"
 DEVICE = "22222222-2222-4222-8222-222222222222"
+ENROLL_CODE = "VB-23456-789AB"
+ENROLL_TOKEN = "vbr1.synthetic.enrollment-token-not-a-real-secret"
 
 
 def proto_varint(value: int) -> bytes:
@@ -420,6 +425,210 @@ class TransportTests(ProbeFixture):
         self.assertEqual(result.delivered, 2)
         self.assertEqual(requests, [1, 2])
         self.assertEqual(self.state.status()["outbox_pending"], 0)
+
+
+class EnrollTests(unittest.TestCase):
+    CONTROL_URL = "https://control.example.invalid"
+    RELAY_URL = "https://relay.example.invalid"
+
+    class CreatedResponse:
+        status = 201
+
+        def __init__(self, body: bytes) -> None:
+            self.body = body
+
+        def __enter__(self) -> "EnrollTests.CreatedResponse":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self.body
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.config_path = self.root / "etc" / "config.json"
+        self.credential_path = self.config_path.parent / "credential.json"
+        self.identity_path = self.root / "var" / "identity.json"
+        self.core_public_key = base64.b64encode(
+            ec.generate_private_key(ec.SECP256R1())
+            .public_key()
+            .public_bytes(
+                serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+            )
+        ).decode("ascii")
+        self.requests: list[dict[str, object]] = []
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def grant(self) -> bytes:
+        return json.dumps(
+            {
+                "workspace_id": WORKSPACE,
+                "device_id": DEVICE,
+                "role": "probe",
+                "relay_url": self.RELAY_URL,
+                "bearer_token": ENROLL_TOKEN,
+                "core": {
+                    "public_key": self.core_public_key,
+                    "epoch": 1,
+                    "key_id": "ingest-epoch-1",
+                },
+            }
+        ).encode("utf-8")
+
+    def created(self, request: object, **_kwargs: object) -> object:
+        self.requests.append(json.loads(request.data))
+        return self.CreatedResponse(self.grant())
+
+    def rejected(self, status: int, error: str) -> object:
+        def reject(request: object, **_kwargs: object) -> object:
+            self.requests.append(json.loads(request.data))
+            raise urllib.error.HTTPError(
+                request.full_url,
+                status,
+                "rejected",
+                {},
+                io.BytesIO(json.dumps({"error": error}).encode("utf-8")),
+            )
+
+        return reject
+
+    def enroll(
+        self,
+        responder: object,
+        *,
+        alias: str | None = "Example build server",
+        **kwargs: object,
+    ) -> dict[str, object]:
+        client = EnrollClient(self.CONTROL_URL)
+        with mock.patch.object(client.opener, "open", side_effect=responder):
+            return enroll_device(
+                code=ENROLL_CODE,
+                control_url=self.CONTROL_URL,
+                config_path=str(self.config_path),
+                identity_path=str(self.identity_path),
+                alias=alias,
+                home_directory=str(self.home),
+                client=client,
+                **kwargs,
+            )
+
+    def test_enrollment_writes_a_configuration_that_load_config_accepts(self) -> None:
+        summary = self.enroll(self.created)
+        identity = load_identity(str(self.identity_path))
+        self.assertEqual(
+            self.requests[0],
+            {
+                "code": ENROLL_CODE,
+                "name": "Example build server",
+                "platform": "macos" if sys.platform == "darwin" else "linux",
+                "signing_public_key": identity.signing_public_key,
+            },
+        )
+        self.assertEqual(os.stat(self.credential_path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.config_path).st_mode & 0o777, 0o644)
+        self.assertNotIn(ENROLL_TOKEN, json.dumps(summary))
+        self.assertNotIn(ENROLL_TOKEN, self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            summary,
+            {
+                "workspace_id": WORKSPACE,
+                "device_id": DEVICE,
+                "role": "probe",
+                "relay_url": self.RELAY_URL,
+                "alias": "Example build server",
+                "config_file": str(self.config_path),
+                "credential_file": str(self.credential_path),
+            },
+        )
+        config = load_config(str(self.config_path))
+        self.assertEqual(config.workspace_id, WORKSPACE)
+        self.assertEqual(config.device_id, DEVICE)
+        self.assertEqual(config.relay_url, self.RELAY_URL)
+        self.assertEqual(config.bearer_token, ENROLL_TOKEN)
+        self.assertEqual(config.key_id, "ingest-epoch-1")
+        self.assertEqual(config.core_epoch, 1)
+        self.assertEqual(base64.b64encode(config.core_public_key).decode(), self.core_public_key)
+        self.assertEqual(config.alias, "Example build server")
+        self.assertEqual(config.home_directory, str(self.home))
+
+    def test_default_name_is_the_hostname_trimmed_to_96_characters(self) -> None:
+        with mock.patch("vibebar_probe.enroll.socket.gethostname", return_value="e" * 200):
+            summary = self.enroll(self.created, alias=None)
+        self.assertEqual(summary["alias"], "e" * 96)
+        self.assertEqual(self.requests[0]["name"], "e" * 96)
+        self.assertEqual(load_config(str(self.config_path)).alias, "e" * 96)
+
+    def test_platform_is_derived_from_sys_platform(self) -> None:
+        with mock.patch("vibebar_probe.enroll.sys.platform", "darwin"):
+            self.enroll(self.created)
+        self.assertEqual(self.requests[0]["platform"], "macos")
+
+    def test_invalid_code_is_actionable_and_writes_nothing(self) -> None:
+        with self.assertRaisesRegex(EnrollError, "invalid, expired, or already used"):
+            self.enroll(self.rejected(404, "invalid_code"))
+        self.assertFalse(self.config_path.exists())
+        self.assertFalse(self.credential_path.exists())
+
+    def test_missing_core_points_at_the_core_enrollment(self) -> None:
+        with self.assertRaisesRegex(EnrollError, "no active Core"):
+            self.enroll(self.rejected(409, "no_active_core"))
+        self.assertFalse(self.credential_path.exists())
+
+    def test_network_failure_suggests_a_retry(self) -> None:
+        def unreachable(_request: object, **_kwargs: object) -> object:
+            raise urllib.error.URLError("name resolution failed")
+
+        with self.assertRaisesRegex(EnrollError, "run enroll again"):
+            self.enroll(unreachable)
+        self.assertFalse(self.credential_path.exists())
+
+    def test_existing_files_are_kept_until_force_is_passed(self) -> None:
+        self.enroll(self.created)
+        first_key = load_identity(str(self.identity_path)).signing_public_key
+        with self.assertRaisesRegex(EnrollError, "--force"):
+            self.enroll(self.created)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(load_config(str(self.config_path)).alias, "Example build server")
+
+        summary = self.enroll(self.created, alias="Renamed probe", force=True)
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.requests[1]["signing_public_key"], first_key)
+        self.assertEqual(summary["alias"], "Renamed probe")
+        self.assertEqual(load_config(str(self.config_path)).alias, "Renamed probe")
+        self.assertEqual(os.stat(self.credential_path).st_mode & 0o777, 0o600)
+
+    def test_control_url_must_use_https(self) -> None:
+        with self.assertRaisesRegex(EnrollError, "HTTPS"):
+            enroll_device(
+                code=ENROLL_CODE,
+                control_url="http://control.example.invalid",
+                config_path=str(self.config_path),
+                identity_path=str(self.identity_path),
+            )
+        self.assertFalse(self.config_path.exists())
+        self.assertFalse(self.identity_path.exists())
+        with mock.patch.dict(os.environ, {"VIBEBAR_PROBE_ALLOW_HTTP": "1"}):
+            client = EnrollClient("http://control.example.invalid/")
+        self.assertEqual(client.control_url, "http://control.example.invalid")
+
+    def test_malformed_code_never_reaches_the_network(self) -> None:
+        client = EnrollClient(self.CONTROL_URL)
+        with mock.patch.object(client.opener, "open", side_effect=AssertionError("no request")):
+            with self.assertRaisesRegex(EnrollError, "VB-XXXXX-XXXXX"):
+                enroll_device(
+                    code="not-a-code",
+                    control_url=self.CONTROL_URL,
+                    config_path=str(self.config_path),
+                    identity_path=str(self.identity_path),
+                    client=client,
+                )
 
 
 if __name__ == "__main__":

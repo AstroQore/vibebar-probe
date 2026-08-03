@@ -42,6 +42,25 @@ Its read-only bind paths intentionally name only the supported session roots;
 adjust the owning home directory during deployment and verify the result with
 `systemd-analyze security` plus a live access audit.
 
+## Enrollment
+
+A workspace owner issues a one-time code in the Vibe Bar control center. On the
+machine that should be observed:
+
+```sh
+vibebar-probe enroll --code VB-XXXXX-XXXXX \
+  --control-url https://control.example.invalid \
+  --alias "Example build server"
+```
+
+`enroll` creates the identity file when it is missing, exchanges the code for a
+device credential, then writes `credential.json` (mode 0600, beside the
+configuration named by `--config`) and the configuration itself (mode 0644).
+It refuses to replace existing files unless `--force` is passed, and prints a
+JSON summary that never contains the relay bearer token. `--control-url` must
+be HTTPS unless `VIBEBAR_PROBE_ALLOW_HTTP=1` is set for local testing, and the
+workspace needs an active Core before a probe can enroll.
+
 ## Design documents
 
 - [Architecture](docs/ARCHITECTURE.md)
