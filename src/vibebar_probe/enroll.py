@@ -15,12 +15,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .canonical import canonical_json
+from .config import permits_scheme
 from .identity import ProbeIdentity, create_identity, load_identity
 
 
 CONSUME_PATH = "/api/v1/enroll/consume"
 CREDENTIAL_FILENAME = "credential.json"
-CONFIG_MODE = 0o644
+CONFIG_MODE = 0o600
 CREDENTIAL_MODE = 0o600
 MAX_NAME_LENGTH = 96
 FALLBACK_NAME = "vibebar-probe"
@@ -54,10 +55,9 @@ def secure_origin(value: str, label: str) -> str:
     """Apply the config.py relay_url rule to any probe-facing origin."""
     url = str(value).rstrip("/")
     parsed = urlsplit(url)
-    allow_http = os.environ.get("VIBEBAR_PROBE_ALLOW_HTTP") == "1"
-    if parsed.scheme != "https" and not (allow_http and parsed.scheme == "http"):
+    if not permits_scheme(parsed):
         raise EnrollError(
-            f"{label} must use HTTPS; set VIBEBAR_PROBE_ALLOW_HTTP=1 only for local testing"
+            f"{label} must use HTTPS (http:// is allowed only for a loopback host)"
         )
     if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise EnrollError(f"{label} must be an origin without credentials, query, or fragment")

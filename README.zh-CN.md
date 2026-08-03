@@ -38,10 +38,11 @@ vibebar-probe enroll --code VB-XXXXX-XXXXX \
 ```
 
 `enroll` 在身份文件缺失时先创建身份，用纳管码换取设备凭据，随后写出
-`credential.json`（mode 0600，与 `--config` 指定的配置同目录）和配置文件
-（mode 0644）。未加 `--force` 时拒绝覆盖已有文件；打印的 JSON 摘要不含
-relay bearer token。除非设置 `VIBEBAR_PROBE_ALLOW_HTTP=1` 做本地测试，
-`--control-url` 必须是 HTTPS；工作区必须已有活跃 Core 才能纳管探针。
+`credential.json` 和配置文件（两者都是 mode 0600，与 `--config` 指定的路径
+同目录）。未加 `--force` 时拒绝覆盖已有文件；打印的 JSON 摘要不含
+relay bearer token。`--control-url` 必须是 HTTPS；仅当 `http://` 指向回环
+主机（`127.0.0.0/8`、`::1` 或 `localhost`）时才允许用于本地测试；工作区
+必须已有活跃 Core 才能纳管探针。
 
 ## 设计文档
 

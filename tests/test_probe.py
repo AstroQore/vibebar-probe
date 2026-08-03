@@ -21,10 +21,10 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from vibebar_probe.canonical import canonical_json
 from vibebar_probe.config import ProbeConfig, load_config
 from vibebar_probe.crypto import decrypt_ingest_for_test, encrypt_ingest
-from vibebar_probe.enroll import EnrollClient, EnrollError, enroll_device
+from vibebar_probe.enroll import EnrollClient, EnrollError, enroll_device, secure_origin
 from vibebar_probe.identity import create_identity, load_identity
 from vibebar_probe.models import SourceObservation, UsageFact
-from vibebar_probe.scanner import UsageScanner
+from vibebar_probe.scanner import UsageScanner, _jsonl, _regular_files
 from vibebar_probe.state import MAX_ENVELOPE_BYTES, ProbeState
 from vibebar_probe.transport import RelayClient
 
@@ -245,6 +245,57 @@ class ScannerTests(ProbeFixture):
         path.write_bytes(b"opaque")
         result = self.scanner().scan()
         self.assertEqual(result.statuses["antigravity"], "unsupported")
+
+    def test_one_bad_session_file_is_skipped_while_siblings_scan(self) -> None:
+        good = self.home / ".codex/sessions/good/session.jsonl"
+        bad = self.home / ".codex/sessions/bad/session.jsonl"
+        good.parent.mkdir(parents=True)
+        bad.parent.mkdir(parents=True)
+        good.write_text(
+            json.dumps(
+                {
+                    "type": "event_msg",
+                    "timestamp": "2026-08-03T06:00:00Z",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {"total_token_usage": {"input_tokens": 50, "output_tokens": 10}},
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        bad.write_text("{ this is not valid json }\n", encoding="utf-8")
+        with self.assertLogs("vibebar_probe.scanner", level="WARNING") as captured:
+            result = self.scanner().scan(datetime(2026, 8, 3, 6, 2, tzinfo=timezone.utc))
+        # A single malformed file is skipped, not promoted to a whole-tool error.
+        self.assertEqual(result.statuses["codex"], "ok")
+        codex_facts = [fact for fact in result.facts if fact.tool == "codex"]
+        self.assertEqual(len(codex_facts), 1)
+        self.assertEqual(codex_facts[0].input_tokens, 50)
+        self.assertEqual(codex_facts[0].output_tokens, 10)
+        # The skip is recorded, never swallowed silently.
+        self.assertTrue(any("codex" in line for line in captured.output))
+
+    def test_read_refuses_symlink_swapped_after_validation(self) -> None:
+        root = self.home / ".codex/sessions/example"
+        root.mkdir(parents=True)
+        victim = root / "session.jsonl"
+        victim.write_text(json.dumps({"type": "context"}) + "\n", encoding="utf-8")
+        # Validation accepts the regular file.
+        self.assertIn(victim, _regular_files(self.home / ".codex/sessions", suffix=".jsonl"))
+        # An attacker swaps the validated path for a symlink to a secret file.
+        secret = self.root / "secret.jsonl"
+        secret.write_text(json.dumps({"secret": "value"}) + "\n", encoding="utf-8")
+        victim.unlink()
+        victim.symlink_to(secret)
+        self.assertEqual(list(_jsonl(victim)), [])
+        # A FIFO swapped in is refused by the post-open regular-file check.
+        fifo = self.root / "pipe.jsonl"
+        os.mkfifo(fifo)
+        self.assertEqual(list(_jsonl(fifo)), [])
+        # A genuine regular file is still read.
+        self.assertEqual([obj for _, obj in _jsonl(secret)], [{"secret": "value"}])
 
 
 class StateTests(ProbeFixture):
@@ -532,7 +583,7 @@ class EnrollTests(unittest.TestCase):
             },
         )
         self.assertEqual(os.stat(self.credential_path).st_mode & 0o777, 0o600)
-        self.assertEqual(os.stat(self.config_path).st_mode & 0o777, 0o644)
+        self.assertEqual(os.stat(self.config_path).st_mode & 0o777, 0o600)
         self.assertNotIn(ENROLL_TOKEN, json.dumps(summary))
         self.assertNotIn(ENROLL_TOKEN, self.config_path.read_text(encoding="utf-8"))
         self.assertEqual(
@@ -604,8 +655,8 @@ class EnrollTests(unittest.TestCase):
         self.assertEqual(load_config(str(self.config_path)).alias, "Renamed probe")
         self.assertEqual(os.stat(self.credential_path).st_mode & 0o777, 0o600)
 
-    def test_control_url_must_use_https(self) -> None:
-        with self.assertRaisesRegex(EnrollError, "HTTPS"):
+    def test_control_url_rejects_non_loopback_http(self) -> None:
+        with self.assertRaisesRegex(EnrollError, "loopback"):
             enroll_device(
                 code=ENROLL_CODE,
                 control_url="http://control.example.invalid",
@@ -614,9 +665,37 @@ class EnrollTests(unittest.TestCase):
             )
         self.assertFalse(self.config_path.exists())
         self.assertFalse(self.identity_path.exists())
-        with mock.patch.dict(os.environ, {"VIBEBAR_PROBE_ALLOW_HTTP": "1"}):
-            client = EnrollClient("http://control.example.invalid/")
-        self.assertEqual(client.control_url, "http://control.example.invalid")
+
+    def test_secure_origin_accepts_only_loopback_http(self) -> None:
+        for origin in (
+            "http://127.0.0.1:18765",
+            "http://127.5.5.5:18765/",
+            "http://[::1]:18765",
+            "http://localhost:18765",
+            "https://relay.example.invalid",
+        ):
+            self.assertEqual(secure_origin(origin, "relay_url"), origin.rstrip("/"))
+        for origin in (
+            "http://control.example.invalid",
+            "http://10.0.0.5:18765",
+            "http://127.0.0.1.example.invalid",
+        ):
+            with self.assertRaisesRegex(EnrollError, "loopback"):
+                secure_origin(origin, "relay_url")
+
+    def test_loopback_http_enrolls_and_load_config_accepts_it(self) -> None:
+        self.RELAY_URL = "http://127.0.0.1:18765"
+        summary = self.enroll(self.created)
+        self.assertEqual(summary["relay_url"], "http://127.0.0.1:18765")
+        self.assertEqual(load_config(str(self.config_path)).relay_url, "http://127.0.0.1:18765")
+
+    def test_load_config_rejects_non_loopback_http_relay(self) -> None:
+        self.enroll(self.created)
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        raw["relay_url"] = "http://relay.example.invalid"
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            load_config(str(self.config_path))
 
     def test_malformed_code_never_reaches_the_network(self) -> None:
         client = EnrollClient(self.CONTROL_URL)

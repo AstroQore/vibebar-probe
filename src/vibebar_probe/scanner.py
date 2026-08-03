@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any, Callable, Iterable
 from urllib.parse import quote
 
@@ -16,12 +18,21 @@ from .config import ProbeConfig
 from .models import ScanResult, SourceObservation, UsageFact
 
 
+logger = logging.getLogger(__name__)
+
 GenerationResolver = Callable[[SourceObservation], int]
 MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024
 
 
 class ParserError(ValueError):
     pass
+
+
+def _skip_source(tool: str, source: SourceObservation, error: Exception) -> None:
+    """Record that one file was skipped without leaking its raw path."""
+    logger.warning(
+        "skipping unreadable %s session file (%s): %s", tool, source.source_key, error
+    )
 
 
 def opaque_key(secret: bytes, kind: str, *parts: object) -> str:
@@ -56,10 +67,39 @@ def _date(value: object, fallback: float) -> str:
     return timestamp(fallback)
 
 
+def _open_regular(path: Path) -> int | None:
+    """Open a file for reading, refusing symlinks and non-regular files.
+
+    A path validated earlier by ``_regular_files`` may be swapped for a symlink
+    or FIFO before this read. ``O_NOFOLLOW`` refuses a symlinked final component
+    and the post-open ``fstat`` refuses anything that is not a regular file, so
+    the swapped path is declined instead of followed.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not S_ISREG(os.fstat(descriptor).st_mode):
+            os.close(descriptor)
+            return None
+    except OSError:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        return None
+    return descriptor
+
+
 def _jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
     """Yield only newline-terminated JSON objects with their byte offsets."""
+    descriptor = _open_regular(path)
+    if descriptor is None:
+        return
     try:
-        with path.open("rb") as handle:
+        with os.fdopen(descriptor, "rb") as handle:
             offset = 0
             while True:
                 line = handle.readline(MAX_JSONL_LINE_BYTES + 1)
@@ -174,65 +214,71 @@ class UsageScanner:
             running = (0, 0, 0)
             previous: tuple[int, int, int] | None = None
             mtime = path.stat().st_mtime
-            for offset, obj in _jsonl(path):
-                payload = obj.get("payload")
-                if isinstance(payload, dict):
-                    if isinstance(payload.get("model"), str):
-                        model = payload["model"]
-                    info_model = payload.get("info")
-                    if isinstance(info_model, dict):
-                        candidate = info_model.get("model") or info_model.get("model_name")
-                        if isinstance(candidate, str):
-                            model = candidate
-                if isinstance(obj.get("model"), str):
-                    model = obj["model"]
-                if obj.get("type") != "event_msg" or not isinstance(payload, dict):
-                    continue
-                if payload.get("type") != "token_count" or not isinstance(payload.get("info"), dict):
-                    continue
-                info = payload["info"]
-                total = info.get("total_token_usage")
-                if isinstance(total, dict):
-                    running = (
-                        _int(total.get("input_tokens")),
-                        _int(total.get("cached_input_tokens", total.get("cache_read_input_tokens"))),
-                        _int(total.get("output_tokens")),
-                    )
-                else:
-                    last = info.get("last_token_usage")
-                    if not isinstance(last, dict):
+            file_facts: list[UsageFact] = []
+            try:
+                for offset, obj in _jsonl(path):
+                    payload = obj.get("payload")
+                    if isinstance(payload, dict):
+                        if isinstance(payload.get("model"), str):
+                            model = payload["model"]
+                        info_model = payload.get("info")
+                        if isinstance(info_model, dict):
+                            candidate = info_model.get("model") or info_model.get("model_name")
+                            if isinstance(candidate, str):
+                                model = candidate
+                    if isinstance(obj.get("model"), str):
+                        model = obj["model"]
+                    if obj.get("type") != "event_msg" or not isinstance(payload, dict):
                         continue
-                    running = (
-                        running[0] + _int(last.get("input_tokens")),
-                        running[1] + _int(last.get("cached_input_tokens", last.get("cache_read_input_tokens"))),
-                        running[2] + _int(last.get("output_tokens")),
+                    if payload.get("type") != "token_count" or not isinstance(payload.get("info"), dict):
+                        continue
+                    info = payload["info"]
+                    total = info.get("total_token_usage")
+                    if isinstance(total, dict):
+                        running = (
+                            _int(total.get("input_tokens")),
+                            _int(total.get("cached_input_tokens", total.get("cache_read_input_tokens"))),
+                            _int(total.get("output_tokens")),
+                        )
+                    else:
+                        last = info.get("last_token_usage")
+                        if not isinstance(last, dict):
+                            continue
+                        running = (
+                            running[0] + _int(last.get("input_tokens")),
+                            running[1] + _int(last.get("cached_input_tokens", last.get("cache_read_input_tokens"))),
+                            running[2] + _int(last.get("output_tokens")),
+                        )
+                    if previous is None:
+                        delta = running
+                    elif any(running[index] < previous[index] for index in range(3)):
+                        delta = running
+                    else:
+                        delta = tuple(max(0, running[index] - previous[index]) for index in range(3))
+                    previous = running
+                    if not any(delta):
+                        continue
+                    event_key = opaque_key(self.secret, "event", source.source_key, generation, offset)
+                    file_facts.append(
+                        UsageFact(
+                            source.source_key,
+                            generation,
+                            event_key,
+                            "codex",
+                            _date(obj.get("timestamp"), mtime),
+                            observed,
+                            model,
+                            input_tokens=max(0, delta[0] - delta[1]),
+                            output_tokens=delta[2],
+                            cache_read_tokens=delta[1],
+                            service_tier=self.config.codex_service_tier,
+                            accounting="cumulative_delta",
+                        )
                     )
-                if previous is None:
-                    delta = running
-                elif any(running[index] < previous[index] for index in range(3)):
-                    delta = running
-                else:
-                    delta = tuple(max(0, running[index] - previous[index]) for index in range(3))
-                previous = running
-                if not any(delta):
-                    continue
-                event_key = opaque_key(self.secret, "event", source.source_key, generation, offset)
-                facts.append(
-                    UsageFact(
-                        source.source_key,
-                        generation,
-                        event_key,
-                        "codex",
-                        _date(obj.get("timestamp"), mtime),
-                        observed,
-                        model,
-                        input_tokens=max(0, delta[0] - delta[1]),
-                        output_tokens=delta[2],
-                        cache_read_tokens=delta[1],
-                        service_tier=self.config.codex_service_tier,
-                        accounting="cumulative_delta",
-                    )
-                )
+            except ParserError as error:
+                _skip_source("codex", source, error)
+                continue
+            facts.extend(file_facts)
         return facts, sources, "ok" if files else "absent"
 
     def _scan_claude(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
@@ -245,57 +291,64 @@ class UsageScanner:
             sources.append(source)
             generation = self.generation(source)
             mtime = path.stat().st_mtime
-            for offset, obj in _jsonl(path):
-                message = obj.get("message")
-                if obj.get("type") != "assistant" or not isinstance(message, dict):
-                    continue
-                usage = message.get("usage")
-                if not isinstance(usage, dict):
-                    continue
-                input_tokens = _int(usage.get("input_tokens"))
-                cache_read = _int(usage.get("cache_read_input_tokens"))
-                cache_create = _int(usage.get("cache_creation_input_tokens"))
-                output_tokens = _int(usage.get("output_tokens"))
-                if not any((input_tokens, cache_read, cache_create, output_tokens)):
-                    continue
-                message_id = message.get("id")
-                request_id = obj.get("requestId")
-                session_id = (
-                    obj.get("sessionId")
-                    or obj.get("session_id")
-                    or (obj.get("metadata") or {}).get("sessionId")
-                    or (message.get("metadata") or {}).get("sessionId")
-                )
-                if all(isinstance(value, str) and value for value in (session_id, message_id, request_id)):
-                    event_key = opaque_key(
-                        self.secret, "claude-event", session_id, message_id, request_id
+            file_candidates: list[tuple[str, _ClaudeCandidate]] = []
+            try:
+                for offset, obj in _jsonl(path):
+                    message = obj.get("message")
+                    if obj.get("type") != "assistant" or not isinstance(message, dict):
+                        continue
+                    usage = message.get("usage")
+                    if not isinstance(usage, dict):
+                        continue
+                    input_tokens = _int(usage.get("input_tokens"))
+                    cache_read = _int(usage.get("cache_read_input_tokens"))
+                    cache_create = _int(usage.get("cache_creation_input_tokens"))
+                    output_tokens = _int(usage.get("output_tokens"))
+                    if not any((input_tokens, cache_read, cache_create, output_tokens)):
+                        continue
+                    message_id = message.get("id")
+                    request_id = obj.get("requestId")
+                    session_id = (
+                        obj.get("sessionId")
+                        or obj.get("session_id")
+                        or (obj.get("metadata") or {}).get("sessionId")
+                        or (message.get("metadata") or {}).get("sessionId")
                     )
-                else:
-                    event_key = opaque_key(
-                        self.secret, "event", source.source_key, generation, offset
+                    if all(isinstance(value, str) and value for value in (session_id, message_id, request_id)):
+                        event_key = opaque_key(
+                            self.secret, "claude-event", session_id, message_id, request_id
+                        )
+                    else:
+                        event_key = opaque_key(
+                            self.secret, "event", source.source_key, generation, offset
+                        )
+                    tier = usage.get("speed") or usage.get("service_tier")
+                    fact = UsageFact(
+                        source.source_key,
+                        generation,
+                        event_key,
+                        "claude",
+                        _date(obj.get("timestamp"), mtime),
+                        observed,
+                        message.get("model") if isinstance(message.get("model"), str) else "claude-sonnet-4-5",
+                        input_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                        cache_read_tokens=cache_read,
+                        cache_creation_tokens=cache_create,
+                        service_tier=tier if isinstance(tier, str) else None,
+                        accounting="exact",
                     )
-                tier = usage.get("speed") or usage.get("service_tier")
-                fact = UsageFact(
-                    source.source_key,
-                    generation,
-                    event_key,
-                    "claude",
-                    _date(obj.get("timestamp"), mtime),
-                    observed,
-                    message.get("model") if isinstance(message.get("model"), str) else "claude-sonnet-4-5",
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    cache_read_tokens=cache_read,
-                    cache_creation_tokens=cache_create,
-                    service_tier=tier if isinstance(tier, str) else None,
-                    accounting="exact",
-                )
-                candidate = _ClaudeCandidate(
-                    fact=fact,
-                    sidechain=bool(obj.get("isSidechain")),
-                    subagent="/subagents/" in str(path),
-                    source_key=source.source_key,
-                )
+                    candidate = _ClaudeCandidate(
+                        fact=fact,
+                        sidechain=bool(obj.get("isSidechain")),
+                        subagent="/subagents/" in str(path),
+                        source_key=source.source_key,
+                    )
+                    file_candidates.append((event_key, candidate))
+            except ParserError as error:
+                _skip_source("claude", source, error)
+                continue
+            for event_key, candidate in file_candidates:
                 existing = winners.get(event_key)
                 if existing is None or self._claude_wins(candidate, existing):
                     winners[event_key] = candidate
@@ -325,24 +378,28 @@ class UsageScanner:
             source = _observation("grok", path, self.secret)
             sources.append(source)
             generation = self.generation(source)
-            fallback_model = self._grok_session_model(path.parent) or "grok-build"
-            timeline = self._grok_timeline(path.parent)
             snapshots: list[tuple[float, int, int, str]] = []
             mtime = path.stat().st_mtime
-            for offset, obj in _jsonl(path):
-                params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
-                meta = obj.get("_meta") if isinstance(obj.get("_meta"), dict) else params.get("_meta")
-                if not isinstance(meta, dict) or "totalTokens" not in meta:
-                    continue
-                total = _int(meta.get("totalTokens"))
-                raw_ms = meta.get("agentTimestampMs")
-                try:
-                    epoch = float(raw_ms) / 1000 if raw_ms is not None else mtime
-                except (TypeError, ValueError):
-                    epoch = mtime
-                direct_model = meta.get("model_id") or meta.get("modelId") or obj.get("model_id") or obj.get("modelId")
-                model = str(direct_model) if isinstance(direct_model, str) and direct_model else self._grok_model_at(epoch, timeline, fallback_model)
-                snapshots.append((epoch, offset, total, model))
+            try:
+                fallback_model = self._grok_session_model(path.parent) or "grok-build"
+                timeline = self._grok_timeline(path.parent)
+                for offset, obj in _jsonl(path):
+                    params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
+                    meta = obj.get("_meta") if isinstance(obj.get("_meta"), dict) else params.get("_meta")
+                    if not isinstance(meta, dict) or "totalTokens" not in meta:
+                        continue
+                    total = _int(meta.get("totalTokens"))
+                    raw_ms = meta.get("agentTimestampMs")
+                    try:
+                        epoch = float(raw_ms) / 1000 if raw_ms is not None else mtime
+                    except (TypeError, ValueError):
+                        epoch = mtime
+                    direct_model = meta.get("model_id") or meta.get("modelId") or obj.get("model_id") or obj.get("modelId")
+                    model = str(direct_model) if isinstance(direct_model, str) and direct_model else self._grok_model_at(epoch, timeline, fallback_model)
+                    snapshots.append((epoch, offset, total, model))
+            except ParserError as error:
+                _skip_source("grok", source, error)
+                continue
             previous: int | None = None
             for epoch, offset, total, model in sorted(snapshots):
                 delta = total if previous is None or total < previous else total - previous
@@ -403,6 +460,8 @@ class UsageScanner:
             ("signals.json", ("primaryModelId", "primary_model_id", "current_model_id", "currentModelId")),
         ):
             path = directory / filename
+            if not path.is_file() or path.is_symlink():
+                continue
             try:
                 value = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError, UnicodeDecodeError):
