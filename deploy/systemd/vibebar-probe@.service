@@ -1,0 +1,69 @@
+[Unit]
+Description=VibeBar outbound usage probe (profile %i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+# The profile subdirectories live inside the shared probe roots, so every
+# instance keeps the same StateDirectory and ConfigurationDirectory as the
+# single-profile unit: /etc/vibebar-probe/profiles/%i and
+# /var/lib/vibebar-probe/profiles/%i.
+StateDirectory=vibebar-probe
+StateDirectoryMode=0700
+ConfigurationDirectory=vibebar-probe
+ConfigurationDirectoryMode=0700
+WorkingDirectory=/var/lib/vibebar-probe
+ExecStart=/opt/vibebar-probe/venv/bin/vibebar-probe --profile %i run
+Environment=PYTHONDONTWRITEBYTECODE=1
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=30s
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+# SQLite may call fchown while creating its WAL. Keep the positive
+# @system-service allow-list and add only that syscall; @resources remains
+# denied. A blanket @privileged deny would override this narrow exception.
+SystemCallFilter=@system-service fchown
+SystemCallFilter=~@resources
+UMask=0077
+
+BindReadOnlyPaths=-/root/.codex/sessions
+BindReadOnlyPaths=-/root/.codex/archived_sessions
+BindReadOnlyPaths=-/root/.claude/projects
+BindReadOnlyPaths=-/root/.config/claude/projects
+BindReadOnlyPaths=-/root/.gemini/antigravity/conversations
+BindReadOnlyPaths=-/root/.gemini/antigravity-cli/conversations
+BindReadOnlyPaths=-/root/.gemini/antigravity-ide/conversations
+BindReadOnlyPaths=-/root/.grok/sessions
+ReadWritePaths=/var/lib/vibebar-probe
+
+MemoryMax=256M
+TasksMax=32
+LimitNOFILE=1024
+
+[Install]
+WantedBy=multi-user.target

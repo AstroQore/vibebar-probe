@@ -11,24 +11,68 @@ from .canonical import timestamp
 from .config import ProbeConfig, load_config
 from .enroll import EnrollError, enroll_device
 from .identity import create_identity, load_identity
+from .profile import (
+    DEFAULT_CONFIG,
+    DEFAULT_IDENTITY,
+    DEFAULT_STATE,
+    ProfileError,
+    ensure_directory,
+    profile_config,
+    profile_identity,
+    profile_state,
+    validate_profile,
+)
 from .scanner import UsageScanner
 from .state import ProbeState
 from .transport import RelayClient
 
 
-DEFAULT_CONFIG = "/etc/vibebar-probe/config.json"
-DEFAULT_IDENTITY = "/var/lib/vibebar-probe/identity.json"
-DEFAULT_STATE = "/var/lib/vibebar-probe/probe.sqlite3"
+# Path option, environment override, single-profile default, profile derivation.
+PATH_OPTIONS = (
+    ("config", "VIBEBAR_PROBE_CONFIG", DEFAULT_CONFIG, profile_config),
+    ("identity", "VIBEBAR_PROBE_IDENTITY", DEFAULT_IDENTITY, profile_identity),
+    ("state", "VIBEBAR_PROBE_STATE", DEFAULT_STATE, profile_state),
+)
+
+
+def _profile_name(value: str) -> str:
+    try:
+        return validate_profile(value)
+    except ProfileError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
+def _shared_options() -> argparse.ArgumentParser:
+    """Options accepted before or after the subcommand.
+
+    argparse.SUPPRESS keeps the unset copy of an option from overwriting the
+    value the other copy already parsed into the same namespace.
+    """
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument(
+        "--profile",
+        type=_profile_name,
+        default=argparse.SUPPRESS,
+        help="Named enrollment, 1-32 characters of [a-z0-9-], with its own identity, "
+        "configuration, credential, and state below the shared probe directories",
+    )
+    for name, variable, default, _derive in PATH_OPTIONS:
+        shared.add_argument(
+            f"--{name}",
+            default=argparse.SUPPRESS,
+            help=f"default: ${variable}, the --profile location, or {default}",
+        )
+    return shared
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Run the VibeBar usage probe")
-    result.add_argument("--config", default=os.environ.get("VIBEBAR_PROBE_CONFIG", DEFAULT_CONFIG))
-    result.add_argument("--identity", default=os.environ.get("VIBEBAR_PROBE_IDENTITY", DEFAULT_IDENTITY))
-    result.add_argument("--state", default=os.environ.get("VIBEBAR_PROBE_STATE", DEFAULT_STATE))
+    shared = _shared_options()
+    result = argparse.ArgumentParser(description="Run the VibeBar usage probe", parents=[shared])
     commands = result.add_subparsers(dest="command", required=True)
-    commands.add_parser("init-identity")
-    enroll = commands.add_parser("enroll", help="Consume a one-time enrollment code")
+    commands.add_parser("init-identity", parents=[shared])
+    enroll = commands.add_parser(
+        "enroll", parents=[shared], help="Consume a one-time enrollment code"
+    )
     enroll.add_argument("--code", required=True, help="One-time enrollment code, VB-XXXXX-XXXXX")
     enroll.add_argument("--control-url", required=True, help="Control API origin, HTTPS only")
     enroll.add_argument("--alias", help="Device name to show in Vibe Bar (default: hostname)")
@@ -38,10 +82,43 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Replace an existing configuration and credential file",
     )
-    commands.add_parser("run-once")
-    commands.add_parser("run")
-    commands.add_parser("status")
+    commands.add_parser("run-once", parents=[shared])
+    commands.add_parser("run", parents=[shared])
+    commands.add_parser("status", parents=[shared])
     return result
+
+
+def resolve_paths(args: argparse.Namespace) -> argparse.Namespace:
+    """Resolve each path: explicit flag, then environment, then profile, then default."""
+    profile = getattr(args, "profile", None)
+    derived: list[str] = []
+    for name, variable, default, derive in PATH_OPTIONS:
+        explicit = getattr(args, name, None)
+        override = os.environ.get(variable)
+        if explicit is not None:
+            value = explicit
+        elif override is not None:
+            value = override
+        elif profile is not None:
+            value = derive(profile)
+            derived.append(name)
+        else:
+            value = default
+        setattr(args, name, value)
+    args.profile = profile
+    args.derived_paths = tuple(derived)
+    return args
+
+
+def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
+    return resolve_paths(parser().parse_args(argv))
+
+
+def _prepare_directories(args: argparse.Namespace, *names: str) -> None:
+    """Create the directories a profile owns; a single-profile layout is untouched."""
+    for name in names:
+        if name in args.derived_paths:
+            ensure_directory(os.path.dirname(getattr(args, name)))
 
 
 def _cycle(config: ProbeConfig, identity_path: str, state: ProbeState) -> dict[str, object]:
@@ -72,8 +149,9 @@ def _cycle(config: ProbeConfig, identity_path: str, state: ProbeState) -> dict[s
 
 
 def main() -> None:
-    args = parser().parse_args()
+    args = parse_arguments()
     if args.command == "init-identity":
+        _prepare_directories(args, "identity")
         identity = create_identity(args.identity)
         print(
             json.dumps(
@@ -87,6 +165,7 @@ def main() -> None:
         )
         return
     if args.command == "enroll":
+        _prepare_directories(args, "config", "identity")
         try:
             summary = enroll_device(
                 code=args.code,
