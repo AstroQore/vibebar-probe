@@ -21,7 +21,7 @@ Bar. This file is the source of truth for future coding agents.
 
 ## Repository boundary
 
-- This repository owns the Rust probe binary, parser fixtures, enrollment
+- This repository owns the Python probe service, parser fixtures, enrollment
   client, local ledger/outbox, packaging, and protocol conformance tests.
 - `AstroQore/vibe-bar` owns the macOS pairing UI, remote ledger import,
   aggregation, source filtering, and presentation.
@@ -29,13 +29,13 @@ Bar. This file is the source of truth for future coding agents.
   may contain a protocol-conformance fake relay for tests, not production
   infrastructure.
 
-## Planned implementation shape
+## Implementation shape
 
-- Rust stable, one static Linux binary where practical.
-- `probe-core`: normalized fact model, parsers, source generations, redaction.
-- `probe-store`: SQLite cursor, ledger, and durable outbox.
-- `probe-transport`: enrollment and opaque batch upload.
-- `vibebar-probe`: CLI and daemon entry point.
+- Python 3.10+ with only `cryptography` as a third-party runtime dependency.
+- `scanner.py`: normalized facts, allowlisted parsers, and source generations.
+- `state.py`: SQLite fact ledger and durable encrypted outbox.
+- `crypto.py` / `transport.py`: protocol framing and outbound HTTPS upload.
+- `cli.py`: identity initialization, one-shot collection, and daemon entry point.
 - No shelling out to the provider CLIs during normal collection.
 
 ## Source allowlist
@@ -82,7 +82,7 @@ file that may contain unrelated secrets.
   values cannot be serialized.
 - Replay, duplicate upload, file truncation, rotation, and 24-hour offline
   recovery tests.
-- Cross-language protocol vectors consumed by both Rust and Swift.
+- Cross-language protocol vectors consumed by both Python and Swift.
 - systemd sandbox verification showing only the explicit source mounts and
   the probe state directory are accessible.
 - A readback proving the relay holds ciphertext only and Vibe Bar totals are

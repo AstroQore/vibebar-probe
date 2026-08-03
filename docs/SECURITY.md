@@ -75,11 +75,12 @@ state.
 
 ## Cryptography and identity
 
-- Use a reviewed HPKE implementation for host-recipient encryption and a
-  reviewed signature implementation for probe authenticity.
+- Use the protocol repository's P-256 ECDH + HKDF-SHA256 + AES-256-GCM
+  construction and P-256 ECDSA signatures through `cryptography` and
+  CryptoKit; do not substitute algorithms locally.
 - Keep private keys in the probe state directory and the macOS Keychain.
-- Do not implement encryption by concatenating raw CryptoKit/RustCrypto
-  primitives without a reviewed protocol and interop vectors.
+- Do not change the protected header, HKDF context, deterministic JSON profile,
+  or signature input without new Python/Swift interop vectors.
 - Enrollment tokens are one-time, scoped, short-lived, and never logged.
 - Rotate and revoke without changing human aliases or losing already imported
   facts.

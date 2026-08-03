@@ -1,47 +1,112 @@
-# VibeBar Probe protocol v1 draft
+# VibeBar Sync protocol v1 draft
 
-This document defines the semantic contract. Cryptographic framing must use a
-reviewed HPKE/signature implementation and cross-language test vectors; do not
-invent a bespoke cipher construction from this prose.
+This document defines the cross-platform semantic contract for Probe, Core,
+relay, iOS, and Web implementations. Cryptographic framing must use reviewed
+libraries and shared golden vectors.
 
-## 1. Compatibility
+## 1. Identifiers and scopes
 
-Every envelope carries:
+- `workspace_id`: random UUID and the hard tenant boundary.
+- `device_id`: random UUID, unique within a workspace.
+- `stream`: one of `ingest`, `control`, or `view`.
+- `sequence`: positive monotonic 63-bit integer per
+  `(workspace_id, producer_id, stream)`.
+- `core_epoch`: positive monotonic integer identifying the active Core lease.
+- `key_id`: opaque identifier for the expected recipient key.
 
-- `protocol_version`;
-- `minimum_consumer_version`;
-- random `probe_id`;
-- monotonic `sequence`;
-- creation and expiry timestamps;
-- encrypted body;
-- probe signature over the canonical envelope bytes.
+No identifier is reused across workspaces. Human aliases remain encrypted.
 
-Consumers reject unknown required fields, unsupported minimum versions,
-invalid signatures, expired enrollment material, sequence rollback, oversized
-batches, and timestamps outside configured skew limits.
+## 2. Relay authentication and authorization
 
-## 2. Enrollment
+Each device has an independent random 256-bit bearer credential. The relay
+stores only its hash and resolves an immutable authorization record:
 
-The Vibe Bar host creates a single-use, short-lived enrollment token containing
-or resolving to:
+```json
+{
+  "workspace_id": "11111111-1111-4111-8111-111111111111",
+  "device_id": "22222222-2222-4222-8222-222222222222",
+  "role": "probe",
+  "status": "active"
+}
+```
 
-- collector-group identifier;
-- host encryption recipient/public key;
-- relay endpoint and pinned logical service identity;
-- scoped enrollment authorization;
-- protocol compatibility range.
+Roles grant only these data-plane capabilities:
 
-The probe returns its random identity, signing public key, supported parser
-versions, platform, and encrypted human-readable alias. No hostname is needed
-in relay-visible metadata.
+| Role | Publish | Consume |
+| --- | --- | --- |
+| `probe` | own `ingest`; own control ACK status through ingest | own `control` |
+| `core` | `control`, `view` | workspace `ingest` |
+| `view` | own cursor/ACK only | recipient-addressed `view` |
 
-## 3. Encrypted body
+The workspace in the URL, credential record, producer record, and database row
+must match. A mismatch returns an authorization error without revealing whether
+the other workspace exists.
 
-The decrypted batch is a deterministic structure equivalent to:
+## 3. Opaque envelope
+
+Relay-visible envelope fields are allowlisted:
+
+```json
+{
+  "protocol_version": 1,
+  "minimum_consumer_version": 1,
+  "workspace_id": "11111111-1111-4111-8111-111111111111",
+  "stream": "ingest",
+  "producer_id": "22222222-2222-4222-8222-222222222222",
+  "sequence": 41,
+  "core_epoch": 1,
+  "key_id": "ingest-epoch-1",
+  "created_at": "2026-08-03T06:01:00Z",
+  "expires_at": "2027-08-04T06:01:00Z",
+  "ephemeral_public_key": "base64-uncompressed-p256-public-key",
+  "nonce": "base64-12-bytes",
+  "ciphertext": "base64-ciphertext-and-tag",
+  "signing_public_key": "base64-uncompressed-p256-public-key",
+  "signature": "base64-64-bytes",
+  "recipients": []
+}
+```
+
+`recipients` is empty for `ingest` and `control`, which have one expected key.
+For `view`, it contains only random recipient device/key IDs and wrapped content
+keys. Provider, tool, model, hostname, alias, account, and usage values never
+appear in this envelope.
+
+The signature covers canonical JSON of every envelope field except `signature`.
+Consumers reject unsupported required versions, unexpected fields, invalid
+signatures, wrong workspace/producer/stream/epoch/key, rollback, admission expiry,
+oversize, and clock skew.
+
+The encryption key is derived from an ephemeral P-256 ECDH exchange with the
+Core recipient key using HKDF-SHA256. The salt is the UTF-8 bytes
+`VibeBar Sync Protocol v1` followed by NUL. The HKDF info is:
+
+```text
+vibebar/envelope/v1 NUL
+stream NUL workspace_id NUL producer_id NUL sequence_u64_be
+```
+
+AES-256-GCM uses a random 12-byte nonce. Its associated data is deterministic
+JSON of the protected header (all envelope fields through
+`signing_public_key`, excluding `ciphertext` and `signature`). Ciphertext
+contains the 16-byte GCM tag. The producer then signs deterministic JSON of
+the complete envelope excluding only `signature` using P-256 ECDSA/SHA-256;
+the signature is fixed-width `r || s`, 32 bytes each.
+
+Deterministic JSON v1 accepts objects, arrays, strings, integers, booleans, and
+null only; floats are forbidden. Object keys are sorted lexicographically,
+UTF-8 is emitted without ASCII escaping, and no insignificant whitespace is
+present. All protocol-generated strings use their documented normalized form.
+
+## 4. Ingest payload
+
+The decrypted body is an allowlisted deterministic object:
 
 ```json
 {
   "schema": 1,
+  "workspace_id": "11111111-1111-4111-8111-111111111111",
+  "producer_id": "22222222-2222-4222-8222-222222222222",
   "probe": {
     "alias": "build server",
     "version": "0.1.0",
@@ -52,9 +117,9 @@ The decrypted batch is a deterministic structure equivalent to:
   "operations": [
     {
       "op": "usage_upsert",
-      "source_key": "keyed-opaque-id",
+      "source_key": "sssssssssssssssssssssssssssssssssssssssssss",
       "source_generation": 3,
-      "event_key": "keyed-opaque-id",
+      "event_key": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "tool": "codex",
       "occurred_at": "2026-08-03T06:00:00Z",
       "observed_at": "2026-08-03T06:01:00Z",
@@ -76,85 +141,96 @@ The decrypted batch is a deterministic structure equivalent to:
   ],
   "status": {
     "last_scan_at": "2026-08-03T06:01:00Z",
-    "backlog_batches": 0,
-    "clock_offset_ms": 12,
-    "applied_control_sequence": 7
+    "backlog_batches": 1,
+    "applied_control_sequence": 0,
+    "sources": {
+      "antigravity": "absent",
+      "claude": "absent",
+      "codex": "ok",
+      "grok": "absent"
+    }
   }
 }
 ```
 
-The example values are synthetic.
+All example values are synthetic. There is no generic metadata map or free-form
+diagnostic field.
 
-## 4. Operations
+## 5. Operations
 
-### `usage_upsert`
+- `usage_upsert`: insert or replace by `(workspace_id, producer_id, event_key)`.
+- `source_reset`: advance a source generation after truncation, replacement,
+  or parser migration.
 
-Insert or replace one normalized fact by `(probe_id, event_key)`. Replaying the
-same operation cannot increase totals.
+`source_removed` and standalone `probe_status` operations are reserved for a
+future schema version; v1 carries allowlisted source health in the batch status.
 
-### `source_reset`
+Negative token deltas are never facts. They trigger generation review/reset.
+Token integers are non-negative and bounded. The probe does not send final USD;
+Core applies its current shared pricing table.
 
-Declare that a source advanced to a new generation after truncation,
-replacement, or parser migration. Facts from earlier generations remain
-auditable but are excluded from current aggregation once the reset commits.
+## 6. Planned control payload
 
-### `source_removed`
+The first thin slice does not yet apply control messages. The planned messages
+are Core-signed, targeted to one probe, monotonic, expiring,
+and idempotent. Initial commands are `pause`, `resume`, `set_retention`,
+`purge_before`, `purge_all`, `rotate_ingest_recipient`, and `revoke`.
 
-Mark a previously visible source absent after a reconciliation grace period.
-Rotation does not immediately erase historical facts.
+A destructive command remains pending until a later signed probe status reports
+its sequence. Relay delivery or ACK alone is not completion evidence.
 
-### `probe_status`
+## 7. View snapshot payload
 
-Report health without usage: parser errors by non-sensitive code, last scan,
-backlog, disk pressure, clock drift, and supported source versions. Error text
-must pass an allowlist and must never include file paths or source lines.
+Core publishes a versioned checkpoint plus optional deltas:
 
-## 5. Accounting semantics
+- workspace and Core epoch;
+- generated-at and data-through timestamps;
+- per-machine freshness/status;
+- source-aware aggregate usage and cost inputs;
+- no raw provider responses, paths, transcripts, credentials, or account IDs.
 
-- `exact`: provider record exposes per-request counters.
-- `cumulative_delta`: tokens are a non-negative delta between consecutive
-  cumulative records in one source.
-- `inferred`: some classification such as model or tier is a documented
-  fallback.
-- `total_only_estimate`: source exposes only a total token counter; input/output
-  split and resulting price are approximate.
+The body is encrypted once with a random content key. That content key is
+wrapped separately for each approved view recipient. A view client accepts only
+snapshots signed by the active Core key and containing its recipient slot.
 
-Negative deltas are never uploaded as facts. They cause a source-generation
-review/reset. Integer fields are non-negative and bounded.
+## 8. Relay routes
 
-## 6. Privacy schema
+The shared HTTP contract is rooted at:
 
-The serializer is an allowlist. There is deliberately no generic metadata map,
-free-form diagnostic string, path, cwd, git branch, email, account ID, session
-ID, message text, provider response, or credential field.
+```text
+/v1/workspaces/{workspace_id}/streams/{stream}/batches
+/v1/workspaces/{workspace_id}/streams/{stream}/acks
+/v1/workspaces/{workspace_id}/status
+```
 
-Identifiers are keyed hashes. The relay must not be able to dictionary-attack
-plain session IDs or correlate the same source across unrelated collector
-groups.
+List responses use an opaque workspace/consumer-scoped cursor. ACK updates only
+that consumer's progress and never deletes shared data. Cursor completion plus
+the post-ACK grace period drives garbage collection; `expires_at` is only an
+upload-admission deadline.
 
-## 7. Relay operations
+## 9. Enrollment
 
-Conceptual endpoints:
+Enrollment grants are single-use, short-lived, workspace-scoped, role-scoped,
+and bound to the expected Core epoch. They resolve to relay service identity,
+protocol range, workspace ID, a scoped device credential, and the appropriate
+recipient/signing keys.
 
-- upload an authenticated opaque batch;
-- list/download batches after a host cursor;
-- acknowledge host import without changing probe upload idempotency;
-- upload/download opaque signed control messages;
-- revoke a probe and delete expired ciphertext.
+Probe enrollment never grants view access. View enrollment never grants ingest
+access. Relay login alone never supplies an E2E private key.
 
-Exact HTTP routes are deployment-specific; conformance is defined by behavior
-and test vectors, not a particular cloud vendor.
+## 10. Accounting semantics
 
-## 8. Control messages
+- `exact`: source exposes per-request counters.
+- `cumulative_delta`: non-negative delta between cumulative records.
+- `inferred`: classification is a documented fallback.
+- `total_only_estimate`: only total tokens are available.
 
-Host-to-probe commands are signed, monotonic, expiring, and idempotent:
+Detailed token fields and `total_only` are mutually exclusive for one fact, so
+aggregation cannot double-count a provider total.
 
-- `pause`, `resume`;
-- `set_retention`;
-- `purge_before`, `purge_all`;
-- `rotate_recipient`;
-- `revoke`.
+## 11. Conformance requirements
 
-A destructive command is not considered complete until Vibe Bar receives a
-later probe status containing the applied control sequence. Relay acceptance
-alone is not proof of remote deletion.
+Implementations share golden fixtures for deterministic JSON, P-256 recipient
+agreement, HKDF-SHA256 context binding, AES-256-GCM, P-256 ECDSA signature,
+wrong-workspace rejection, wrong-role rejection, per-consumer cursors, replay,
+expiry, key rotation, and payload privacy allowlists.

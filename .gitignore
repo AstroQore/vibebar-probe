@@ -4,4 +4,9 @@ target/
 *.db
 *.db-shm
 *.db-wal
-
+.venv/
+__pycache__/
+*.py[cod]
+dist/
+build/
+*.egg-info/
