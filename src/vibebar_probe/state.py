@@ -267,6 +267,32 @@ class ProbeState:
             self._set_metadata("last_status_batch_at", str(current))
             return sequence
 
+    def requeue_operations(self) -> int:
+        """Send every retained operation back to the queue, unsent.
+
+        Used when the workspace's Core recipient key rotates. The facts
+        themselves are still valid — only the key they were sealed under is
+        stale — so clearing `queued_sequence` makes the next `enqueue` re-emit
+        them under the new key. Same idiom `record_facts` uses when a fact
+        changes.
+
+        Outbox rows are deliberately untouched. The relay accepts a producer
+        sequence only at exactly `last_sequence + 1`, and refuses a sequence it
+        already holds unless the ciphertext is byte-identical, so deleting or
+        renumbering pending batches would either open a gap or collide — either
+        one wedges the stream permanently. The stale ciphertext still uploads
+        and the new Core skips it as superseded, which costs one round trip per
+        pending batch and cannot break the contract.
+
+        A replacement Core also starts with no history it can decrypt, so
+        re-queueing the whole retained ledger is what restores the workspace's
+        replay window rather than only its future.
+        """
+        with self.connection:
+            return self.connection.execute(
+                "UPDATE operations SET queued_sequence = NULL WHERE queued_sequence IS NOT NULL"
+            ).rowcount
+
     def ready_outbox(self, now: int | None = None, limit: int = 25) -> list[OutboxBatch]:
         current = int(time.time()) if now is None else now
         rows = self.connection.execute(

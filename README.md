@@ -57,10 +57,53 @@ vibebar-probe enroll --code VB-XXXXX-XXXXX \
 device credential, then writes `credential.json` and the configuration itself
 (both mode 0600, beside the path named by `--config`). It refuses to replace
 existing files unless `--force` is passed, and prints a JSON summary that never
-contains the relay bearer token. `--control-url` must be HTTPS; a plain
-`http://` origin is accepted only when it points at a loopback host
-(`127.0.0.0/8`, `::1`, or `localhost`) for local testing, and the workspace
+contains the relay bearer token or the control token. `--control-url` must be
+HTTPS; a plain `http://` origin is accepted only when it points at a loopback
+host (`127.0.0.0/8`, `::1`, or `localhost`) for local testing, and the workspace
 needs an active Core before a probe can enroll.
+
+## Following a Core rotation
+
+A probe encrypts to exactly one recipient: the workspace's active Core.
+Revoking that Core and enrolling a replacement changes the recipient key, the
+epoch and the key id, so a probe still holding the old values keeps producing
+batches the new Core reads as superseded — the workspace goes quiet until every
+`config.json` is rewritten by hand.
+
+Enrollment therefore also stores a **control token** in `credential.json` and a
+`control_url` in `config.json`. With both present the probe asks the Control API
+for the current Core key at most once every `core_key_refresh_seconds` (default
+300), so a rotation is picked up within about five minutes. When the answer
+differs it rewrites `config.json` atomically, keeps it mode 0600, and seals
+everything from that cycle onwards to the new key. `enroll` reports whether the
+pair was issued as `"auto_follow"` in its summary.
+
+That answer only ever comes from the Control API over TLS with the device's own
+token — never from the relay. The relay is deliberately a zero-knowledge store;
+one able to publish a "new core public key" could redirect all future ciphertext
+to a key it controls.
+
+Auto-follow can never take a probe down. A failed poll, an unreachable Control
+API, a workspace between Cores (`409 no_active_core`), or a revoked device
+(`403 device_revoked`, which then backs off for an hour) each leave the current
+configuration in place and let the cycle carry on.
+
+Batches already queued in the outbox were sealed to the previous Core and stay
+where they are: the relay accepts a producer sequence only at exactly
+`last_sequence + 1`, so dropping or renumbering pending batches would wedge the
+stream. They upload and the new Core skips them, while the normalized facts
+behind them are re-queued and re-sent under the new key — which also hands the
+replacement Core the retained history it otherwise could not decrypt.
+
+Both fields are optional. A probe enrolled before this existed keeps working
+exactly as before; it simply does not follow rotations until an operator adds a
+token minted by the control plane and restarts the unit.
+
+The shipped systemd units grant `ReadWritePaths=/etc/vibebar-probe` for this.
+`ProtectSystem=strict` mounts `/etc` read-only and `ConfigurationDirectory=`
+does not lift that, so without the exception the rewrite fails and the probe
+keeps using the revoked key — logged, but still quiet. If you run a modified
+unit, keep that path writable.
 
 ## Multiple workspaces
 
