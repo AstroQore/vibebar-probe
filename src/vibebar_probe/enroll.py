@@ -12,10 +12,9 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from .canonical import canonical_json
-from .config import permits_scheme
+from .config import probe_origin, valid_token
 from .identity import ProbeIdentity, create_identity, load_identity
 
 
@@ -44,6 +43,9 @@ class EnrollGrant:
     core_public_key: str
     core_epoch: int
     key_id: str
+    # Optional: a Control API that predates auto-follow returns no token, and
+    # the probe must still enroll — it just will not track a Core rotation.
+    control_token: str | None = None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -53,17 +55,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def secure_origin(value: str, label: str) -> str:
     """Apply the config.py relay_url rule to any probe-facing origin."""
-    url = str(value).rstrip("/")
-    parsed = urlsplit(url)
-    if not permits_scheme(parsed):
-        raise EnrollError(
-            f"{label} must use HTTPS (http:// is allowed only for a loopback host)"
-        )
-    if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise EnrollError(f"{label} must be an origin without credentials, query, or fragment")
-    if parsed.path not in ("", "/"):
-        raise EnrollError(f"{label} must not contain a path")
-    return url
+    return probe_origin(value, label, EnrollError)
 
 
 def _error_code(error: urllib.error.HTTPError) -> str:
@@ -201,10 +193,13 @@ def _grant(payload: dict[str, object]) -> EnrollGrant:
                 "control API returned a Core key that is not an uncompressed P-256 point"
             )
         bearer_token = str(payload["bearer_token"])
-        if not 32 <= len(bearer_token.encode("utf-8")) <= 512 or any(
-            character.isspace() for character in bearer_token
-        ):
+        if not valid_token(bearer_token):
             raise EnrollError("control API returned an unusable relay bearer token")
+        control_token = payload.get("control_token")
+        if control_token is not None:
+            control_token = str(control_token)
+            if not valid_token(control_token):
+                raise EnrollError("control API returned an unusable control token")
         core_epoch = int(core.get("epoch", 1))
         return EnrollGrant(
             workspace_id=str(uuid.UUID(str(payload["workspace_id"]))),
@@ -215,6 +210,7 @@ def _grant(payload: dict[str, object]) -> EnrollGrant:
             core_public_key=core_public_key,
             core_epoch=core_epoch,
             key_id=str(core.get("key_id") or f"ingest-epoch-{core_epoch}"),
+            control_token=control_token,
         )
     except (KeyError, TypeError, ValueError) as error:
         raise EnrollError(
@@ -235,6 +231,9 @@ def enroll_device(
 ) -> dict[str, object]:
     """Consume a one-time enrollment code and provision this probe's files."""
     normalized_code = _normalized_code(code)
+    # Validated here, not just inside EnrollClient, because it is persisted:
+    # config.json keeps it as the origin the probe polls for key rotations.
+    control_origin = secure_origin(control_url, "--control-url")
     name = _device_name(alias)
     client = client or EnrollClient(control_url)
     config_file = Path(os.path.abspath(os.path.expanduser(config_path)))
@@ -253,34 +252,38 @@ def enroll_device(
             }
         )
     )
-    _write_json(
-        credential_file,
-        {
-            "schema": 1,
-            "workspace_id": grant.workspace_id,
-            "device_id": grant.device_id,
-            "role": grant.role,
-            "bearer_token": grant.bearer_token,
-        },
-        CREDENTIAL_MODE,
-        force,
-        "probe credential",
-    )
+    credential: dict[str, object] = {
+        "schema": 1,
+        "workspace_id": grant.workspace_id,
+        "device_id": grant.device_id,
+        "role": grant.role,
+        "bearer_token": grant.bearer_token,
+    }
+    # The control token is a credential, so it lives beside the bearer token in
+    # the 0600 file and never in config.json.
+    if grant.control_token is not None:
+        credential["control_token"] = grant.control_token
+    _write_json(credential_file, credential, CREDENTIAL_MODE, force, "probe credential")
+    configuration: dict[str, object] = {
+        "schema": 1,
+        "workspace_id": grant.workspace_id,
+        "device_id": grant.device_id,
+        "relay_url": grant.relay_url,
+        "credential_file": str(credential_file),
+        "core_public_key": grant.core_public_key,
+        "core_epoch": grant.core_epoch,
+        "key_id": grant.key_id,
+        "alias": name,
+        "home_directory": home,
+    }
+    # Only worth recording when there is a token to present with it; the pair
+    # is what arms auto-follow.
+    if grant.control_token is not None:
+        configuration["control_url"] = control_origin
     try:
         _write_json(
             config_file,
-            {
-                "schema": 1,
-                "workspace_id": grant.workspace_id,
-                "device_id": grant.device_id,
-                "relay_url": grant.relay_url,
-                "credential_file": str(credential_file),
-                "core_public_key": grant.core_public_key,
-                "core_epoch": grant.core_epoch,
-                "key_id": grant.key_id,
-                "alias": name,
-                "home_directory": home,
-            },
+            configuration,
             CONFIG_MODE,
             force,
             "probe configuration",
@@ -289,6 +292,7 @@ def enroll_device(
         # Never leave a bearer token behind without the config that scopes it.
         credential_file.unlink(missing_ok=True)
         raise
+    # Still token-free: `auto_follow` reports only whether one was issued.
     return {
         "workspace_id": grant.workspace_id,
         "device_id": grant.device_id,
@@ -297,4 +301,5 @@ def enroll_device(
         "alias": name,
         "config_file": str(config_file),
         "credential_file": str(credential_file),
+        "auto_follow": grant.control_token is not None,
     }

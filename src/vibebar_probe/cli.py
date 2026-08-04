@@ -9,6 +9,7 @@ import time
 
 from .canonical import timestamp
 from .config import ProbeConfig, load_config
+from .core_key import CoreKeyFollower
 from .enroll import EnrollError, enroll_device
 from .identity import create_identity, load_identity
 from .profile import (
@@ -121,7 +122,20 @@ def _prepare_directories(args: argparse.Namespace, *names: str) -> None:
             ensure_directory(os.path.dirname(getattr(args, name)))
 
 
-def _cycle(config: ProbeConfig, identity_path: str, state: ProbeState) -> dict[str, object]:
+def _cycle(
+    config: ProbeConfig,
+    identity_path: str,
+    state: ProbeState,
+    follower: CoreKeyFollower | None = None,
+) -> tuple[ProbeConfig, dict[str, object]]:
+    """Run one scan/enqueue/upload cycle; return the configuration to reuse.
+
+    The Core key is refreshed first so anything enqueued below is already
+    sealed to the current recipient. `follower.refresh` never raises: a failed
+    poll returns the configuration untouched and the cycle carries on.
+    """
+    if follower is not None:
+        config = follower.refresh(config, state)
     identity = load_identity(identity_path)
     scanner = UsageScanner(config, identity.identifier_secret, state.register_source)
     scanned_at = timestamp()
@@ -135,11 +149,12 @@ def _cycle(config: ProbeConfig, identity_path: str, state: ProbeState) -> dict[s
     )
     upload = RelayClient(config).upload_ready(state)
     pruned = state.prune(config.replay_days)
-    return {
+    return config, {
         "sources": result.statuses,
         "facts_observed": len(result.facts),
         "facts_changed": changed,
         "enqueued_sequence": sequence,
+        "core_epoch": config.core_epoch,
         "uploaded": upload.delivered,
         "deferred": upload.deferred,
         "permanent_errors": upload.permanent_errors,
@@ -190,9 +205,13 @@ def main() -> None:
         return
     config = load_config(args.config)
     state = ProbeState(args.state)
+    # Armed only when enrollment left both a control URL and a control token
+    # behind; an older probe simply never polls.
+    follower = CoreKeyFollower(args.config)
     try:
         if args.command == "run-once":
-            print(json.dumps(_cycle(config, args.identity, state), separators=(",", ":"), sort_keys=True))
+            _, summary = _cycle(config, args.identity, state, follower)
+            print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
             return
         running = True
 
@@ -203,7 +222,9 @@ def main() -> None:
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         while running:
-            summary = _cycle(config, args.identity, state)
+            # A rotation adopted mid-cycle has to survive into the next one,
+            # so the loop carries the configuration the cycle handed back.
+            config, summary = _cycle(config, args.identity, state, follower)
             print(json.dumps(summary, separators=(",", ":"), sort_keys=True), flush=True)
             deadline = time.monotonic() + config.scan_interval_seconds
             while running and time.monotonic() < deadline:

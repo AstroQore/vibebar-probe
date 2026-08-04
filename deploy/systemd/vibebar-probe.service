@@ -56,6 +56,11 @@ BindReadOnlyPaths=-/root/.gemini/antigravity-cli/conversations
 BindReadOnlyPaths=-/root/.gemini/antigravity-ide/conversations
 BindReadOnlyPaths=-/root/.grok/sessions
 ReadWritePaths=/var/lib/vibebar-probe
+# Core-key auto-follow rewrites config.json in place when the workspace
+# rotates its Core. ProtectSystem=strict mounts /etc read-only and
+# ConfigurationDirectory= does not lift that, so the exception has to be
+# explicit or the probe silently keeps encrypting to the revoked key.
+ReadWritePaths=/etc/vibebar-probe
 
 MemoryMax=256M
 TasksMax=32

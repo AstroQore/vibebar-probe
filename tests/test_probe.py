@@ -22,6 +22,14 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from vibebar_probe.canonical import canonical_json
 from vibebar_probe.cli import main, parse_arguments
 from vibebar_probe.config import ProbeConfig, load_config
+from vibebar_probe.core_key import (
+    ControlClient,
+    CoreKeyError,
+    CoreKeyFollower,
+    CoreMaterial,
+    DeviceRevoked,
+    NoActiveCore,
+)
 from vibebar_probe.crypto import decrypt_ingest_for_test, encrypt_ingest
 from vibebar_probe.enroll import EnrollClient, EnrollError, enroll_device, secure_origin
 from vibebar_probe.identity import create_identity, load_identity
@@ -42,6 +50,16 @@ WORKSPACE = "11111111-1111-4111-8111-111111111111"
 DEVICE = "22222222-2222-4222-8222-222222222222"
 ENROLL_CODE = "VB-23456-789AB"
 ENROLL_TOKEN = "vbr1.synthetic.enrollment-token-not-a-real-secret"
+CONTROL_TOKEN = "vbc1.synthetic.control-token-not-a-real-secret"
+
+
+def p256_recipient() -> tuple[ec.EllipticCurvePrivateKey, str]:
+    """A throwaway recipient keypair plus its base64 X9.63 public half."""
+    private = ec.generate_private_key(ec.SECP256R1())
+    encoded = private.public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+    return private, base64.b64encode(encoded).decode("ascii")
 
 
 def proto_varint(value: int) -> bytes:
@@ -526,21 +544,22 @@ class EnrollTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def grant(self) -> bytes:
-        return json.dumps(
-            {
-                "workspace_id": WORKSPACE,
-                "device_id": DEVICE,
-                "role": "probe",
-                "relay_url": self.RELAY_URL,
-                "bearer_token": ENROLL_TOKEN,
-                "core": {
-                    "public_key": self.core_public_key,
-                    "epoch": 1,
-                    "key_id": "ingest-epoch-1",
-                },
-            }
-        ).encode("utf-8")
+    def grant(self, control_token: str | None = CONTROL_TOKEN) -> bytes:
+        payload = {
+            "workspace_id": WORKSPACE,
+            "device_id": DEVICE,
+            "role": "probe",
+            "relay_url": self.RELAY_URL,
+            "bearer_token": ENROLL_TOKEN,
+            "core": {
+                "public_key": self.core_public_key,
+                "epoch": 1,
+                "key_id": "ingest-epoch-1",
+            },
+        }
+        if control_token is not None:
+            payload["control_token"] = control_token
+        return json.dumps(payload).encode("utf-8")
 
     def created(self, request: object, **_kwargs: object) -> object:
         self.requests.append(json.loads(request.data))
@@ -595,6 +614,10 @@ class EnrollTests(unittest.TestCase):
         self.assertEqual(os.stat(self.config_path).st_mode & 0o777, 0o600)
         self.assertNotIn(ENROLL_TOKEN, json.dumps(summary))
         self.assertNotIn(ENROLL_TOKEN, self.config_path.read_text(encoding="utf-8"))
+        # Neither credential is ever printed, and the control token lives only
+        # in the 0600 credential file — never in config.json.
+        self.assertNotIn(CONTROL_TOKEN, json.dumps(summary))
+        self.assertNotIn(CONTROL_TOKEN, self.config_path.read_text(encoding="utf-8"))
         self.assertEqual(
             summary,
             {
@@ -605,8 +628,11 @@ class EnrollTests(unittest.TestCase):
                 "alias": "Example build server",
                 "config_file": str(self.config_path),
                 "credential_file": str(self.credential_path),
+                "auto_follow": True,
             },
         )
+        credential = json.loads(self.credential_path.read_text(encoding="utf-8"))
+        self.assertEqual(credential["control_token"], CONTROL_TOKEN)
         config = load_config(str(self.config_path))
         self.assertEqual(config.workspace_id, WORKSPACE)
         self.assertEqual(config.device_id, DEVICE)
@@ -617,6 +643,23 @@ class EnrollTests(unittest.TestCase):
         self.assertEqual(base64.b64encode(config.core_public_key).decode(), self.core_public_key)
         self.assertEqual(config.alias, "Example build server")
         self.assertEqual(config.home_directory, str(self.home))
+        self.assertEqual(config.control_url, self.CONTROL_URL)
+        self.assertEqual(config.control_token, CONTROL_TOKEN)
+        self.assertEqual(config.core_key_refresh_seconds, 300)
+        self.assertTrue(config.follows_core_key)
+
+    def test_a_control_api_without_control_tokens_still_enrolls(self) -> None:
+        """A backend that predates auto-follow must not break enrollment."""
+        summary = self.enroll(lambda request, **_kwargs: self.CreatedResponse(self.grant(None)))
+        self.assertFalse(summary["auto_follow"])
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertNotIn("control_url", raw)
+        credential = json.loads(self.credential_path.read_text(encoding="utf-8"))
+        self.assertNotIn("control_token", credential)
+        config = load_config(str(self.config_path))
+        self.assertIsNone(config.control_url)
+        self.assertIsNone(config.control_token)
+        self.assertFalse(config.follows_core_key)
 
     def test_default_name_is_the_hostname_trimmed_to_96_characters(self) -> None:
         with mock.patch("vibebar_probe.enroll.socket.gethostname", return_value="e" * 200):
@@ -719,6 +762,551 @@ class EnrollTests(unittest.TestCase):
                 )
 
 
+class CoreKeyFollowTests(unittest.TestCase):
+    """Auto-follow: a probe converges on the workspace's current Core key.
+
+    Every poll is stubbed. Nothing here touches the network.
+    """
+
+    CONTROL_URL = "https://control.example.invalid"
+    RELAY_URL = "https://relay.example.invalid"
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.old_private, self.old_public = p256_recipient()
+        self.new_private, self.new_public = p256_recipient()
+        self.config_path = self.root / "etc" / "config.json"
+        self.credential_path = self.config_path.parent / "credential.json"
+        self.config_path.parent.mkdir(parents=True)
+        self.write_files(control=True)
+        self.identity_path = self.root / "identity.json"
+        self.identity = create_identity(str(self.identity_path))
+        self.state_path = self.root / "probe.sqlite3"
+        self.state = ProbeState(str(self.state_path))
+        self.clock = 1000.0
+        self.calls: list[tuple[str, str]] = []
+
+    def tearDown(self) -> None:
+        self.state.close()
+        self.temp.cleanup()
+
+    def write_files(self, *, control: bool) -> None:
+        credential: dict[str, object] = {
+            "schema": 1,
+            "workspace_id": WORKSPACE,
+            "device_id": DEVICE,
+            "role": "probe",
+            "bearer_token": ENROLL_TOKEN,
+        }
+        configuration: dict[str, object] = {
+            "schema": 1,
+            "workspace_id": WORKSPACE,
+            "device_id": DEVICE,
+            "relay_url": self.RELAY_URL,
+            "credential_file": str(self.credential_path),
+            "core_public_key": self.old_public,
+            "core_epoch": 1,
+            "key_id": "ingest-epoch-1",
+            "alias": "Example build server",
+            "home_directory": str(self.home),
+        }
+        if control:
+            credential["control_token"] = CONTROL_TOKEN
+            configuration["control_url"] = self.CONTROL_URL
+        for path, payload in (
+            (self.credential_path, credential),
+            (self.config_path, configuration),
+        ):
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            os.chmod(path, 0o600)
+
+    def material(self, *, epoch: int = 5, workspace: str = WORKSPACE) -> CoreMaterial:
+        return CoreMaterial(
+            workspace_id=workspace,
+            relay_url=self.RELAY_URL,
+            core_public_key=base64.b64decode(self.new_public, validate=True),
+            core_epoch=epoch,
+            key_id=f"ingest-epoch-{epoch}",
+        )
+
+    def follower(self, answer: object) -> CoreKeyFollower:
+        """A follower whose client returns, or raises, `answer` on every poll."""
+        calls = self.calls
+
+        class StubClient:
+            def __init__(self, control_url: str, control_token: str) -> None:
+                calls.append((control_url, control_token))
+
+            def fetch_workspace(self) -> CoreMaterial:
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer  # type: ignore[return-value]
+
+        return CoreKeyFollower(
+            str(self.config_path),
+            client_factory=StubClient,
+            clock=lambda: self.clock,
+        )
+
+    def enqueue(self, config: ProbeConfig, now: int) -> dict[str, object]:
+        sequence = self.state.enqueue(
+            config=config,
+            identity=self.identity,
+            source_statuses={"codex": "ok"},
+            last_scan_at="2026-08-03T06:00:00Z",
+            force_heartbeat=True,
+            now=now,
+        )
+        assert sequence is not None
+        row = self.state.connection.execute(
+            "SELECT envelope_json FROM outbox WHERE sequence = ?", (sequence,)
+        ).fetchone()
+        return json.loads(row["envelope_json"])
+
+    # -- adoption ----------------------------------------------------
+
+    def test_epoch_change_rewrites_config_and_reseals_to_the_new_key(self) -> None:
+        config = load_config(str(self.config_path))
+        before = self.enqueue(config, now=100)
+        self.assertEqual(before["core_epoch"], 1)
+        # The pre-rotation batch is readable only by the outgoing Core.
+        decrypt_ingest_for_test(before, self.old_private)
+
+        with self.assertLogs("vibebar_probe.core_key", level="WARNING") as captured:
+            updated = self.follower(self.material()).refresh(config, self.state)
+
+        self.assertEqual(self.calls, [(self.CONTROL_URL, CONTROL_TOKEN)])
+        self.assertEqual(updated.core_epoch, 5)
+        self.assertEqual(updated.key_id, "ingest-epoch-5")
+        self.assertEqual(
+            base64.b64encode(updated.core_public_key).decode("ascii"), self.new_public
+        )
+        # One line, naming the epoch change and no key material.
+        self.assertEqual(len(captured.output), 1)
+        self.assertIn("epoch 1 -> 5", captured.output[0])
+        self.assertNotIn(self.new_public, captured.output[0])
+        self.assertNotIn(CONTROL_TOKEN, captured.output[0])
+
+        # The rewrite is durable, still owner-only, and still parses.
+        self.assertEqual(os.stat(self.config_path).st_mode & 0o777, 0o600)
+        reloaded = load_config(str(self.config_path))
+        self.assertEqual(reloaded.core_epoch, 5)
+        self.assertEqual(reloaded.key_id, "ingest-epoch-5")
+        self.assertEqual(
+            base64.b64encode(reloaded.core_public_key).decode("ascii"), self.new_public
+        )
+        # Untouched fields survive the partial rewrite.
+        self.assertEqual(reloaded.relay_url, self.RELAY_URL)
+        self.assertEqual(reloaded.alias, "Example build server")
+        self.assertEqual(reloaded.control_url, self.CONTROL_URL)
+        self.assertEqual(reloaded.control_token, CONTROL_TOKEN)
+        # No stray temp file left beside it.
+        self.assertEqual(
+            sorted(p.name for p in self.config_path.parent.iterdir()),
+            ["config.json", "credential.json"],
+        )
+
+        after = self.enqueue(updated, now=101)
+        self.assertEqual(after["core_epoch"], 5)
+        self.assertEqual(after["key_id"], "ingest-epoch-5")
+        decrypt_ingest_for_test(after, self.new_private)
+        with self.assertRaises(Exception):
+            decrypt_ingest_for_test(after, self.old_private)
+
+    def test_rotation_requeues_operations_and_keeps_the_sequence_contiguous(self) -> None:
+        """The relay only accepts `last_sequence + 1`, so nothing may be dropped."""
+        fact = UsageFact(
+            source_key="s" * 43,
+            source_generation=1,
+            event_key="e" * 43,
+            tool="codex",
+            occurred_at="2026-08-03T06:00:00Z",
+            observed_at="2026-08-03T06:01:00Z",
+            model="example-model",
+            input_tokens=10,
+        )
+        config = load_config(str(self.config_path))
+        self.state.record_facts([fact])
+        stale = self.enqueue(config, now=100)
+        self.assertEqual(stale["sequence"], 1)
+        self.assertEqual(self.state.status()["unbatched_operations"], 0)
+        self.assertEqual(self.state.status()["outbox_pending"], 1)
+
+        updated = self.follower(self.material()).refresh(config, self.state)
+
+        status = self.state.status()
+        # The undelivered batch is still there, still numbered 1: deleting or
+        # renumbering it would open a gap the relay refuses forever.
+        self.assertEqual(status["outbox_pending"], 1)
+        self.assertEqual(status["oldest_pending_sequence"], 1)
+        self.assertEqual(status["next_sequence"], 2)
+        # Its facts are queued again so they get resealed to the new Core.
+        self.assertEqual(status["unbatched_operations"], 1)
+
+        fresh = self.enqueue(updated, now=101)
+        self.assertEqual(fresh["sequence"], 2)  # contiguous, never reused
+        self.assertEqual(fresh["core_epoch"], 5)
+        payload = json.loads(decrypt_ingest_for_test(fresh, self.new_private))
+        self.assertEqual(payload["previous_sequence"], 1)
+        self.assertEqual([op["event_key"] for op in payload["operations"]], ["e" * 43])
+
+    # -- failures never disturb a working probe ----------------------
+
+    def test_a_failed_poll_leaves_the_configuration_untouched(self) -> None:
+        original = self.config_path.read_text(encoding="utf-8")
+        config = load_config(str(self.config_path))
+        for answer in (
+            CoreKeyError("cannot reach the control API"),
+            NoActiveCore("workspace has no active Core yet"),
+            RuntimeError("something entirely unexpected"),
+        ):
+            with self.subTest(answer=type(answer).__name__):
+                self.clock += 10_000
+                with self.assertLogs("vibebar_probe.core_key"):
+                    unchanged = self.follower(answer).refresh(config, self.state)
+                self.assertEqual(unchanged, config)
+                self.assertEqual(self.config_path.read_text(encoding="utf-8"), original)
+                self.assertEqual(self.state.status()["unbatched_operations"], 0)
+
+    def test_a_revoked_device_stops_asking_for_a_long_while(self) -> None:
+        config = load_config(str(self.config_path))
+        follower = self.follower(DeviceRevoked("device is revoked"))
+        with self.assertLogs("vibebar_probe.core_key", level="ERROR") as captured:
+            self.assertEqual(follower.refresh(config, self.state), config)
+        self.assertIn("revoked", captured.output[0])
+        # A normal refresh window later it is still not asking again.
+        self.clock += 600
+        self.assertEqual(follower.refresh(config, self.state), config)
+        self.assertEqual(len(self.calls), 1)
+        # Only after the much longer revoked backoff does it retry.
+        self.clock += 3600
+        with self.assertLogs("vibebar_probe.core_key", level="ERROR"):
+            follower.refresh(config, self.state)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_an_answer_for_another_workspace_is_ignored(self) -> None:
+        original = self.config_path.read_text(encoding="utf-8")
+        config = load_config(str(self.config_path))
+        other = "99999999-9999-4999-8999-999999999999"
+        with self.assertLogs("vibebar_probe.core_key", level="ERROR"):
+            unchanged = self.follower(self.material(workspace=other)).refresh(
+                config, self.state
+            )
+        self.assertEqual(unchanged, config)
+        self.assertEqual(self.config_path.read_text(encoding="utf-8"), original)
+
+    def test_a_stale_epoch_never_rolls_the_probe_backwards(self) -> None:
+        config = load_config(str(self.config_path))
+        rotated = self.follower(self.material(epoch=5)).refresh(config, self.state)
+        self.assertEqual(rotated.core_epoch, 5)
+        current = self.config_path.read_text(encoding="utf-8")
+
+        # A stale read must not move the probe back onto a dead lease.
+        self.clock += 10_000
+        stale = CoreMaterial(
+            workspace_id=WORKSPACE,
+            relay_url=self.RELAY_URL,
+            core_public_key=base64.b64decode(self.old_public, validate=True),
+            core_epoch=2,
+            key_id="ingest-epoch-2",
+        )
+        with self.assertLogs("vibebar_probe.core_key", level="WARNING") as captured:
+            unchanged = self.follower(stale).refresh(rotated, self.state)
+        self.assertEqual(unchanged, rotated)
+        self.assertIn("already at 5", captured.output[0])
+        self.assertEqual(self.config_path.read_text(encoding="utf-8"), current)
+
+    def test_a_new_key_at_the_same_epoch_is_adopted(self) -> None:
+        """Rotation normally bumps the epoch, but an operator can re-key in
+        place with seed-workspace.mjs. The Control API is authoritative, so a
+        genuinely different key at the current epoch is still followed."""
+        config = load_config(str(self.config_path))
+        rekeyed = CoreMaterial(
+            workspace_id=WORKSPACE,
+            relay_url=self.RELAY_URL,
+            core_public_key=base64.b64decode(self.new_public, validate=True),
+            core_epoch=1,
+            key_id="ingest-epoch-1",
+        )
+        with self.assertLogs("vibebar_probe.core_key", level="WARNING"):
+            updated = self.follower(rekeyed).refresh(config, self.state)
+        self.assertEqual(updated.core_epoch, 1)
+        self.assertEqual(
+            base64.b64encode(load_config(str(self.config_path)).core_public_key).decode(),
+            self.new_public,
+        )
+
+    def test_an_unchanged_answer_rewrites_nothing(self) -> None:
+        config = load_config(str(self.config_path))
+        same = CoreMaterial(
+            workspace_id=WORKSPACE,
+            relay_url=self.RELAY_URL,
+            core_public_key=config.core_public_key,
+            core_epoch=config.core_epoch,
+            key_id=config.key_id,
+        )
+        written_at = os.stat(self.config_path).st_mtime_ns
+        self.assertEqual(self.follower(same).refresh(config, self.state), config)
+        self.assertEqual(os.stat(self.config_path).st_mtime_ns, written_at)
+        self.assertEqual(self.state.status()["unbatched_operations"], 0)
+
+    # -- probes that predate auto-follow ------------------------------
+
+    def test_a_probe_without_a_control_token_never_polls(self) -> None:
+        self.write_files(control=False)
+        config = load_config(str(self.config_path))
+        self.assertFalse(config.follows_core_key)
+        original = self.config_path.read_text(encoding="utf-8")
+
+        def explode(*_args: object) -> object:
+            raise AssertionError("a probe with no control token must not poll")
+
+        follower = CoreKeyFollower(
+            str(self.config_path), client_factory=explode, clock=lambda: self.clock
+        )
+        self.assertEqual(follower.refresh(config, self.state), config)
+        self.assertEqual(self.config_path.read_text(encoding="utf-8"), original)
+
+    def test_a_control_url_without_a_token_stays_disarmed(self) -> None:
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        credential = json.loads(self.credential_path.read_text(encoding="utf-8"))
+        del credential["control_token"]
+        self.credential_path.write_text(json.dumps(credential), encoding="utf-8")
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+        config = load_config(str(self.config_path))
+        self.assertEqual(config.control_url, self.CONTROL_URL)
+        self.assertIsNone(config.control_token)
+        self.assertFalse(config.follows_core_key)
+
+    # -- the run loop actually uses it --------------------------------
+
+    def test_run_once_follows_the_key_and_reports_the_epoch(self) -> None:
+        """The cycle refreshes before it enqueues, and hands the new config back."""
+        material = self.material()
+        calls = self.calls
+
+        class StubControlClient:
+            def __init__(self, control_url: str, control_token: str) -> None:
+                calls.append((control_url, control_token))
+
+            def fetch_workspace(self) -> CoreMaterial:
+                return material
+
+        class StubRelayClient:
+            def __init__(self, _config: ProbeConfig) -> None:
+                pass
+
+            def upload_ready(self, _state: ProbeState) -> object:
+                # Nothing in this suite may touch the network.
+                from vibebar_probe.transport import UploadResult
+
+                return UploadResult(0, 0, 0)
+
+        self.state.close()
+        stdout = io.StringIO()
+        argv = [
+            "vibebar-probe",
+            "run-once",
+            "--config",
+            str(self.config_path),
+            "--identity",
+            str(self.identity_path),
+            "--state",
+            str(self.state_path),
+        ]
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch("vibebar_probe.core_key.ControlClient", StubControlClient))
+            stack.enter_context(mock.patch("vibebar_probe.cli.RelayClient", StubRelayClient))
+            stack.enter_context(mock.patch.dict(os.environ, {}, clear=True))
+            stack.enter_context(mock.patch.object(sys, "argv", argv))
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            main()
+        self.state = ProbeState(str(self.state_path))
+
+        summary = json.loads(stdout.getvalue())
+        self.assertEqual(calls, [(self.CONTROL_URL, CONTROL_TOKEN)])
+        self.assertEqual(summary["core_epoch"], 5)
+        # The batch this cycle produced is already sealed to the new Core.
+        envelope = json.loads(
+            self.state.connection.execute(
+                "SELECT envelope_json FROM outbox ORDER BY sequence DESC LIMIT 1"
+            ).fetchone()["envelope_json"]
+        )
+        self.assertEqual(envelope["core_epoch"], 5)
+        decrypt_ingest_for_test(envelope, self.new_private)
+        self.assertEqual(load_config(str(self.config_path)).core_epoch, 5)
+
+    # -- polling cadence ----------------------------------------------
+
+    def test_the_poll_is_rate_limited_to_the_refresh_interval(self) -> None:
+        config = load_config(str(self.config_path))
+        follower = self.follower(self.material(epoch=1))
+        follower.refresh(config, self.state)
+        self.assertEqual(len(self.calls), 1)
+        # Same cycle a minute later: the daemon scans far more often than it
+        # needs to ask the Control API anything.
+        self.clock += 60
+        follower.refresh(config, self.state)
+        self.assertEqual(len(self.calls), 1)
+        self.clock += 241  # past the 300s default
+        follower.refresh(config, self.state)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_the_refresh_interval_is_configurable_and_bounded(self) -> None:
+        raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        raw["core_key_refresh_seconds"] = 60
+        self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+        self.assertEqual(load_config(str(self.config_path)).core_key_refresh_seconds, 60)
+        for invalid in (29, 86401):
+            with self.subTest(value=invalid):
+                raw["core_key_refresh_seconds"] = invalid
+                self.config_path.write_text(json.dumps(raw), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "core_key_refresh_seconds"):
+                    load_config(str(self.config_path))
+
+
+class ControlClientTests(unittest.TestCase):
+    """The HTTP half of auto-follow, with the opener mocked out."""
+
+    CONTROL_URL = "https://control.example.invalid"
+
+    class Response:
+        def __init__(self, body: bytes, status: int = 200) -> None:
+            self.body = body
+            self.status = status
+
+        def __enter__(self) -> "ControlClientTests.Response":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, size: int | None = None) -> bytes:
+            return self.body if size is None else self.body[:size]
+
+    def setUp(self) -> None:
+        _, self.core_public_key = p256_recipient()
+        self.client = ControlClient(self.CONTROL_URL, CONTROL_TOKEN)
+
+    def body(self, **overrides: object) -> bytes:
+        payload: dict[str, object] = {
+            "workspace_id": WORKSPACE,
+            "relay_url": "https://relay.example.invalid",
+            "core": {
+                "public_key": self.core_public_key,
+                "epoch": 5,
+                "key_id": "ingest-epoch-5",
+            },
+        }
+        payload.update(overrides)
+        return json.dumps(payload).encode("utf-8")
+
+    def fetch(self, responder: object) -> CoreMaterial:
+        with mock.patch.object(self.client.opener, "open", side_effect=responder):
+            return self.client.fetch_workspace()
+
+    def responds(self, body: bytes) -> object:
+        def respond(request: object, **_kwargs: object) -> object:
+            self.request = request
+            return self.Response(body)
+
+        return respond
+
+    def rejects(self, status: int, error: str) -> object:
+        def reject(request: object, **_kwargs: object) -> object:
+            raise urllib.error.HTTPError(
+                request.full_url,
+                status,
+                "rejected",
+                {},
+                io.BytesIO(json.dumps({"error": error}).encode("utf-8")),
+            )
+
+        return reject
+
+    def test_a_healthy_answer_parses_into_core_material(self) -> None:
+        material = self.fetch(self.responds(self.body()))
+        self.assertEqual(self.request.full_url, f"{self.CONTROL_URL}/api/v1/probe/workspace")
+        self.assertEqual(self.request.get_method(), "GET")
+        self.assertEqual(
+            self.request.get_header("Authorization"), f"Bearer {CONTROL_TOKEN}"
+        )
+        self.assertEqual(material.workspace_id, WORKSPACE)
+        self.assertEqual(material.core_epoch, 5)
+        self.assertEqual(material.key_id, "ingest-epoch-5")
+        self.assertEqual(
+            base64.b64encode(material.core_public_key).decode("ascii"), self.core_public_key
+        )
+
+    def test_the_documented_refusals_map_to_their_own_exceptions(self) -> None:
+        with self.assertRaises(DeviceRevoked):
+            self.fetch(self.rejects(403, "device_revoked"))
+        with self.assertRaises(NoActiveCore):
+            self.fetch(self.rejects(409, "no_active_core"))
+        for status, error in ((401, "unauthorized"), (429, "rate_limited"), (503, "unavailable")):
+            with self.subTest(status=status):
+                with self.assertRaises(CoreKeyError):
+                    self.fetch(self.rejects(status, error))
+
+    def test_a_malformed_body_is_refused_before_it_reaches_the_config(self) -> None:
+        cases = {
+            "not a P-256 point": self.body(
+                core={
+                    "public_key": base64.b64encode(b"\x04" + b"\x00" * 10).decode(),
+                    "epoch": 5,
+                    "key_id": "ingest-epoch-5",
+                }
+            ),
+            "compressed point": self.body(
+                core={
+                    "public_key": base64.b64encode(b"\x02" + b"\x00" * 64).decode(),
+                    "epoch": 5,
+                    "key_id": "ingest-epoch-5",
+                }
+            ),
+            "zero epoch": self.body(
+                core={"public_key": self.core_public_key, "epoch": 0, "key_id": "k"}
+            ),
+            "empty key id": self.body(
+                core={"public_key": self.core_public_key, "epoch": 5, "key_id": ""}
+            ),
+            "oversized key id": self.body(
+                core={"public_key": self.core_public_key, "epoch": 5, "key_id": "k" * 129}
+            ),
+            "no core block": self.body(core=None),
+            "plain http relay": self.body(relay_url="http://relay.example.invalid"),
+            "workspace is not a uuid": self.body(workspace_id="not-a-uuid"),
+            "not an object": b"[]",
+            "not json": b"<html>gateway error</html>",
+        }
+        for label, body in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(CoreKeyError):
+                    self.fetch(self.responds(body))
+
+    def test_an_implausibly_large_body_is_refused(self) -> None:
+        with self.assertRaisesRegex(CoreKeyError, "implausibly large"):
+            self.fetch(self.responds(b"x" * (64 * 1024 + 1)))
+
+    def test_a_network_failure_is_a_core_key_error(self) -> None:
+        def unreachable(_request: object, **_kwargs: object) -> object:
+            raise urllib.error.URLError("name resolution failed")
+
+        with self.assertRaisesRegex(CoreKeyError, "cannot reach"):
+            self.fetch(unreachable)
+
+    def test_the_control_origin_rule_matches_the_relay_one(self) -> None:
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            ControlClient("http://control.example.invalid", CONTROL_TOKEN)
+        self.assertEqual(
+            ControlClient("http://127.0.0.1:14000/", CONTROL_TOKEN).control_url,
+            "http://127.0.0.1:14000",
+        )
+
+
 class ProfileTests(unittest.TestCase):
     CONTROL_URL = "https://control.example.invalid"
     RELAY_URL = "https://relay.example.invalid"
@@ -775,6 +1363,7 @@ class ProfileTests(unittest.TestCase):
                     "role": "probe",
                     "relay_url": ProfileTests.RELAY_URL,
                     "bearer_token": ENROLL_TOKEN,
+                    "control_token": CONTROL_TOKEN,
                     "core": {
                         "public_key": core_public_key,
                         "epoch": 1,
@@ -907,6 +1496,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(summary["config_file"], str(self.config_path))
         self.assertEqual(summary["credential_file"], str(self.credential_path))
         self.assertNotIn(ENROLL_TOKEN, printed)
+        self.assertNotIn(CONTROL_TOKEN, printed)
         self.assertEqual(os.stat(self.config_path.parent).st_mode & 0o777, 0o700)
         self.assertEqual(os.stat(self.identity_path.parent).st_mode & 0o777, 0o700)
         self.assertEqual(os.stat(self.credential_path).st_mode & 0o777, 0o600)

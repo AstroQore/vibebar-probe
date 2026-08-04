@@ -15,9 +15,13 @@ Bar. This file is the source of truth for future coding agents.
    written only below the configured state directory.
 5. The relay is not trusted with plaintext usage. It receives opaque,
    authenticated, end-to-end encrypted batches.
-6. Costs are calculated by Vibe Bar from normalized token facts and its current
+6. The relay is likewise never a source of key material. The Core recipient
+   key comes only from the Control API over TLS with the device's own
+   credential, because a relay able to name a recipient key could redirect all
+   future ciphertext to a key it controls.
+7. Costs are calculated by Vibe Bar from normalized token facts and its current
    pricing table. The probe does not make historical USD values authoritative.
-7. Account-wide quota and per-machine token activity remain separate concepts.
+8. Account-wide quota and per-machine token activity remain separate concepts.
 
 ## Repository boundary
 
@@ -35,8 +39,25 @@ Bar. This file is the source of truth for future coding agents.
 - `scanner.py`: normalized facts, allowlisted parsers, and source generations.
 - `state.py`: SQLite fact ledger and durable encrypted outbox.
 - `crypto.py` / `transport.py`: protocol framing and outbound HTTPS upload.
+- `core_key.py`: polls the Control API for the workspace's current Core
+  recipient key and rewrites `config.json` atomically when it rotates. Never
+  raises into the run loop — a failed poll keeps the current key.
 - `cli.py`: identity initialization, one-shot collection, and daemon entry point.
 - No shelling out to the provider CLIs during normal collection.
+
+## Outbox and producer sequence
+
+The relay accepts an ingest batch only at exactly `last_sequence + 1` for a
+`(workspace, producer, stream)`, and refuses a sequence it already holds unless
+the ciphertext is byte-identical. So nothing may ever delete, renumber, or
+re-encrypt an outbox row that already has a sequence: a gap and a collision
+both wedge the stream permanently, and only a manual reset would clear it.
+
+When the Core key rotates, `state.requeue_operations()` therefore clears
+`queued_sequence` on the retained `operations` rows — the same idiom
+`record_facts` uses — and leaves the outbox untouched. Stale batches upload and
+the new Core skips them as superseded; their facts are resent under the new key
+in fresh, contiguous sequences.
 
 ## Source allowlist
 
