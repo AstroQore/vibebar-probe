@@ -1513,6 +1513,36 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(config.home_directory, str(self.home))
         self.assertEqual(base64.b64encode(config.core_public_key).decode(), self.core_public_key)
 
+    def test_enrollment_prompts_when_code_flag_is_omitted(self) -> None:
+        client = self.stub_client()
+        with mock.patch("vibebar_probe.cli.getpass.getpass", return_value=ENROLL_CODE) as prompt:
+            printed = self.run_cli(
+                [
+                    "enroll",
+                    "--profile",
+                    self.PROFILE,
+                    "--control-url",
+                    self.CONTROL_URL,
+                    "--alias",
+                    "Example build server",
+                    "--home-directory",
+                    str(self.home),
+                ],
+                client=client,
+            )
+        prompt.assert_called_once()
+        self.assertEqual(self.requests[0]["code"], ENROLL_CODE)
+        self.assertNotIn(ENROLL_CODE, printed)
+
+    def test_version_and_self_test_need_no_real_configuration(self) -> None:
+        version = self.run_cli(["version"]).strip()
+        self.assertEqual(version, "0.2.0")
+        result = json.loads(self.run_cli(["self-test"]))
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["identity_created"])
+        self.assertEqual(result["version"], version)
+        self.assertEqual(result["state"]["outbox_pending"], 0)
+
     def test_a_second_profile_gets_its_own_identity_key(self) -> None:
         client = self.stub_client()
         for name in (self.PROFILE, "team3"):

@@ -4,8 +4,9 @@
 它是普通守护进程，不是 AI agent：在产生 CLI 日志的机器上解析 token 元数据，
 只向 Vibe Bar 主机回报经过规范化、去内容化并加密的用量事实。
 
-> 当前状态：Linux 薄切片已经实现本地解析、SQLite 事实账本、持久化密文
-> outbox 和只出站 Relay 上传；尚未部署到生产环境。
+> 当前状态：Linux x86-64 服务已通过官方 Relay 与 macOS Core 端到端运行。
+> `0.2.x` 开始提供单文件可执行程序以及带校验、回滚的安装/更新工具；源码安装
+> 仅用于开发。
 
 ## 产品边界
 
@@ -15,6 +16,55 @@
 - Provider 凭据、提示词、回复、工作目录、邮箱和原始会话日志永不离开被采集机器。
 
 第一批数据源为 Codex CLI、Claude Code、AntiGravity CLI（`agy`）和 Grok CLI。
+
+## 安装 Linux 二进制
+
+官方包当前支持 64 位 systemd Linux。从公开 GitHub Release 下载压缩包和校验
+文件，先校验再解压安装：
+
+```sh
+gh release download v0.2.0 --repo AstroQore/vibebar-probe \
+  --pattern 'vibebar-probe-0.2.0-linux-x86_64.tar.gz*'
+sha256sum -c vibebar-probe-0.2.0-linux-x86_64.tar.gz.sha256
+tar -xzf vibebar-probe-0.2.0-linux-x86_64.tar.gz
+cd vibebar-probe-0.2.0-linux-x86_64
+sudo ./install.sh                  # 默认观察 /root
+# 或：sudo ./install.sh --observe-user example
+```
+
+安装器不开放任何端口。程序以不可变版本安装在
+`/opt/vibebar-probe/releases/`，`current` 软链原子切换；配置与状态始终独立存放
+在 `/etc/vibebar-probe` 和 `/var/lib/vibebar-probe`。
+
+在 Vibe Bar 控制台创建一次性 Probe 码后执行纳管。CLI 会安全提示输入码，不会把
+它写入 shell 历史：
+
+```sh
+sudo /opt/vibebar-probe/current/vibebar-probe enroll \
+  --control-url https://vibebar.aqor.io \
+  --home-directory /root \
+  --alias "My server"
+sudo systemctl enable --now vibebar-probe.service
+sudo systemctl status --no-pager vibebar-probe.service
+sudo /opt/vibebar-probe/current/vibebar-probe status
+```
+
+### 更新与回滚
+
+同样下载并校验新版本，解压后执行：
+
+```sh
+sudo /usr/local/sbin/vibebar-probe-update \
+  --bundle "$PWD/vibebar-probe-<version>-linux-x86_64"
+```
+
+更新器会校验二进制、执行离线自检、停止活跃 Probe 服务、备份
+`/var/lib/vibebar-probe`、原子切换 `current`，并确认服务保持运行；失败时自动切回
+上个版本。纳管凭据和持久化 outbox 不会被更新流程修改。
+
+旧的 `0.1.x` 源码/virtualenv 安装还没有内置更新器。首次升级请运行一次 `0.2.0`
+安装器，把它迁移到不可变二进制目录；原有纳管配置、身份、状态和待发 outbox 都会
+保留。
 
 ## 本地测试
 
@@ -32,12 +82,13 @@ P-256 身份；`run-once` 执行一次扫描/上传，`run` 持续重试持久�
 工作区管理员在 Vibe Bar 控制台签发一次性纳管码，然后在被采集机器上执行：
 
 ```sh
-vibebar-probe enroll --code VB-XXXXX-XXXXX \
+vibebar-probe enroll \
   --control-url https://control.example.invalid \
   --alias "Example build server"
 ```
 
-`enroll` 在身份文件缺失时先创建身份，用纳管码换取设备凭据，随后写出
+省略 `--code` 时，`enroll` 会安全提示输入；随后在身份文件缺失时先创建身份，
+用纳管码换取设备凭据，再写出
 `credential.json` 和配置文件（两者都是 mode 0600，与 `--config` 指定的路径
 同目录）。未加 `--force` 时拒绝覆盖已有文件；打印的 JSON 摘要既不含
 relay bearer token，也不含 control token。`--control-url` 必须是 HTTPS；仅当
@@ -119,4 +170,4 @@ profile 推导。
 - 不把单机 token 活动误称为账号级订阅额度用量。
 - 不在被采集机器上暴露 SSH 或入站 HTTP 端口。
 
-项目许可证与公开发布方式留待初版设计批准后决定。
+仓库将公开发布。许可证尚未选定；在 AQ 选定许可证前，默认版权限制仍然适用。

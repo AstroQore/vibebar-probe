@@ -6,9 +6,9 @@ metadata produced by supported coding CLIs, normalizes token events on the
 machine where they were created, and reports encrypted, content-free usage
 facts to a Vibe Bar host.
 
-> Status: the first Linux thin slice implements local parsing, a SQLite fact
-> ledger, durable encrypted outbox, and outbound Relay upload. It has not been
-> deployed to production yet.
+> Status: the Linux x86-64 service is running end to end with the hosted Relay
+> and macOS Core. Release `0.2.x` adds a self-contained executable plus verified
+> install/update/rollback tooling; source installs remain for development only.
 
 ## Product boundary
 
@@ -24,6 +24,59 @@ The probe is deliberately separate from the macOS app:
 
 The first target data sources are Codex CLI, Claude Code, AntiGravity CLI
 (`agy`), and Grok CLI.
+
+## Install the Linux binary
+
+The official bundle currently targets 64-bit systemd Linux. Download both
+assets from the public GitHub Release, verify the archive before extracting,
+then run the bundled installer:
+
+```sh
+gh release download v0.2.0 --repo AstroQore/vibebar-probe \
+  --pattern 'vibebar-probe-0.2.0-linux-x86_64.tar.gz*'
+sha256sum -c vibebar-probe-0.2.0-linux-x86_64.tar.gz.sha256
+tar -xzf vibebar-probe-0.2.0-linux-x86_64.tar.gz
+cd vibebar-probe-0.2.0-linux-x86_64
+sudo ./install.sh                  # observes /root by default
+# Or: sudo ./install.sh --observe-user example
+```
+
+The installer opens no port. It installs an immutable release below
+`/opt/vibebar-probe/releases/`, atomically points `/opt/vibebar-probe/current`
+at it, installs hardened systemd units, and leaves configuration and state in
+`/etc/vibebar-probe` and `/var/lib/vibebar-probe`.
+
+Create a one-time Probe code in the Vibe Bar control center, then enroll. The
+CLI prompts for the code so it does not enter shell history:
+
+```sh
+sudo /opt/vibebar-probe/current/vibebar-probe enroll \
+  --control-url https://vibebar.aqor.io \
+  --home-directory /root \
+  --alias "My server"
+sudo systemctl enable --now vibebar-probe.service
+sudo systemctl status --no-pager vibebar-probe.service
+sudo /opt/vibebar-probe/current/vibebar-probe status
+```
+
+### Update and rollback
+
+Download and verify the newer bundle in the same way, extract it, then run:
+
+```sh
+sudo /usr/local/sbin/vibebar-probe-update \
+  --bundle "$PWD/vibebar-probe-<version>-linux-x86_64"
+```
+
+The updater verifies the bundled executable, runs its offline self-test,
+stops active Probe units, backs up `/var/lib/vibebar-probe`, switches the
+`current` symlink atomically, and requires the restarted units to stay active.
+On failure it restores the previous symlink and restarts the previous release.
+It never modifies enrollment credentials or the durable outbox.
+
+An older `0.1.x` source/virtualenv installation has no bundled updater. Run the
+`0.2.0` installer once to migrate it to the immutable binary layout; enrollment
+configuration, identity, state, and pending outbox rows remain in place.
 
 ## Local test
 
@@ -48,12 +101,13 @@ A workspace owner issues a one-time code in the Vibe Bar control center. On the
 machine that should be observed:
 
 ```sh
-vibebar-probe enroll --code VB-XXXXX-XXXXX \
+vibebar-probe enroll \
   --control-url https://control.example.invalid \
   --alias "Example build server"
 ```
 
-`enroll` creates the identity file when it is missing, exchanges the code for a
+`enroll` securely prompts for the code when `--code` is omitted, creates the
+identity file when it is missing, exchanges the code for a
 device credential, then writes `credential.json` and the configuration itself
 (both mode 0600, beside the path named by `--config`). It refuses to replace
 existing files unless `--force` is passed, and prints a JSON summary that never
@@ -149,5 +203,5 @@ profiles; it repeats the same hardening and keeps the shared
   subscription quota usage.
 - It does not expose SSH or an inbound HTTP port on observed machines.
 
-The project license and publication plan remain intentionally undecided until
-the initial design is approved.
+The repository is public. No license grant has been selected yet; until AQ
+chooses one, normal copyright restrictions apply.

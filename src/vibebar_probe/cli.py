@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import signal
 import sys
+import tempfile
 import time
 
 from .canonical import timestamp
@@ -26,6 +28,7 @@ from .profile import (
 from .scanner import UsageScanner
 from .state import ProbeState
 from .transport import RelayClient
+from . import __version__
 
 
 # Path option, environment override, single-profile default, profile derivation.
@@ -74,7 +77,10 @@ def parser() -> argparse.ArgumentParser:
     enroll = commands.add_parser(
         "enroll", parents=[shared], help="Consume a one-time enrollment code"
     )
-    enroll.add_argument("--code", required=True, help="One-time enrollment code, VB-XXXXX-XXXXX")
+    enroll.add_argument(
+        "--code",
+        help="One-time enrollment code; omit to enter it without shell-history exposure",
+    )
     enroll.add_argument("--control-url", required=True, help="Control API origin, HTTPS only")
     enroll.add_argument("--alias", help="Device name to show in Vibe Bar (default: hostname)")
     enroll.add_argument("--home-directory", help="Home directory to observe (default: this user's)")
@@ -86,6 +92,8 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("run-once", parents=[shared])
     commands.add_parser("run", parents=[shared])
     commands.add_parser("status", parents=[shared])
+    commands.add_parser("self-test", parents=[shared])
+    commands.add_parser("version", parents=[shared])
     return result
 
 
@@ -165,6 +173,35 @@ def _cycle(
 
 def main() -> None:
     args = parse_arguments()
+    if args.command == "version":
+        print(__version__)
+        return
+    if args.command == "self-test":
+        # Offline release smoke test: exercise the bundled cryptography wheel,
+        # identity persistence, SQLite/WAL state, and CLI imports without
+        # reading a real home directory or contacting Control/Relay.
+        with tempfile.TemporaryDirectory(prefix="vibebar-probe-self-test-") as root:
+            identity_path = os.path.join(root, "identity.json")
+            state_path = os.path.join(root, "probe.sqlite3")
+            identity = create_identity(identity_path)
+            state = ProbeState(state_path)
+            try:
+                status = state.status()
+            finally:
+                state.close()
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "version": __version__,
+                        "identity_created": bool(identity.identity_id),
+                        "state": status,
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+            )
+        return
     if args.command == "init-identity":
         _prepare_directories(args, "identity")
         identity = create_identity(args.identity)
@@ -181,9 +218,10 @@ def main() -> None:
         return
     if args.command == "enroll":
         _prepare_directories(args, "config", "identity")
+        code = args.code or getpass.getpass("One-time enrollment code: ")
         try:
             summary = enroll_device(
-                code=args.code,
+                code=code,
                 control_url=args.control_url,
                 config_path=args.config,
                 identity_path=args.identity,

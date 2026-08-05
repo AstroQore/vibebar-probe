@@ -40,7 +40,32 @@ Mutable state is never stored in a release directory:
 Changing `current` cannot remove the identity, credential, unacknowledged
 outbox, source cursors, or scan ledger.
 
-## Planned updater transaction
+## Implemented 0.2 transaction
+
+Release `0.2.x` ships a single-file Linux executable in a versioned bundle.
+`install.sh` installs the systemd units and observed-home bind mounts;
+`update.sh` (also installed as `/usr/local/sbin/vibebar-probe-update`) performs
+the following bounded transaction:
+
+1. Verify the bundle's executable SHA-256 and require its reported version to
+   match `VERSION`.
+2. Extract nothing as root: the operator verifies the outer archive before
+   extraction, and the updater copies only the named regular executable into a
+   new immutable release directory.
+3. Run `vibebar-probe self-test` without a production config, home directory,
+   state database, or network request.
+4. Stop every active `vibebar-probe*.service` unit and create a mode-0600
+   backup of `/var/lib/vibebar-probe`.
+5. Replace `/opt/vibebar-probe/current` with an atomic symlink rename, restart
+   the units, and require them to remain active after the readiness window.
+6. If readiness fails, atomically restore the previous symlink and restart the
+   previous units. The new release remains available for inspection.
+
+Configuration, identities, credentials, facts, and the durable outbox are
+outside every release directory. Updating the executable therefore never
+renumbers or deletes a producer sequence.
+
+## Signed channel transaction
 
 The eventual `vibebar-probe update` command will perform one bounded
 transaction:
@@ -81,20 +106,23 @@ couple Probe availability to Relay or Control Plane availability. A failed
 update leaves collection running on the previous version and keeps all pending
 usage locally.
 
-## Current thin-slice procedure
+## Downloading a public release
 
-Until the signed updater exists, updates are manual and use the same immutable
-layout:
+Until the offline Ed25519 channel manifest is enabled, the public GitHub
+Release and its separately downloaded archive checksum are the distribution
+boundary:
 
-1. transfer an operator-verified Git archive;
-2. compare SHA-256 before extraction;
-3. extract it to `/opt/vibebar-probe/releases/<full-revision>`;
-4. run the full test suite and one `run-once` with production configuration;
-5. switch `/opt/vibebar-probe/current` atomically and restart systemd;
-6. verify systemd, the Probe status ledger, all source statuses, Relay receipt,
-   and absence of new seccomp audit failures;
-7. switch the symlink back if verification fails.
+1. Download both `vibebar-probe-<version>-linux-x86_64.tar.gz` and its
+   `.sha256` asset from the matching GitHub Release.
+2. Run `sha256sum -c` before extracting.
+3. Run the bundled installer for a first install, or the installed updater with
+   `--bundle` for an existing machine.
+4. Verify systemd, `vibebar-probe status`, the encrypted Relay receipt, and the
+   Core's imported sequence.
 
-Do not update source files in place, rebuild from an unpinned branch on the
-server, delete the previous release during rollout, or put provider/Relay
-credentials into an artifact.
+The checksum prevents accidental corruption but is not a substitute for the
+planned pinned Ed25519 release identity if GitHub itself is compromised. Do
+not enable unattended downloads until that signed manifest and pinned public
+key ship. Do not update source files in place, rebuild from an unpinned branch
+on the server, delete the previous release during rollout, or put
+provider/Relay credentials into an artifact.

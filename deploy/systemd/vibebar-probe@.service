@@ -16,7 +16,7 @@ StateDirectoryMode=0700
 ConfigurationDirectory=vibebar-probe
 ConfigurationDirectoryMode=0700
 WorkingDirectory=/var/lib/vibebar-probe
-ExecStart=/opt/vibebar-probe/venv/bin/vibebar-probe --profile %i run
+ExecStart=/opt/vibebar-probe/current/vibebar-probe --profile %i run
 Environment=PYTHONDONTWRITEBYTECODE=1
 Restart=on-failure
 RestartSec=15s
@@ -65,6 +65,8 @@ ReadWritePaths=/var/lib/vibebar-probe
 # ConfigurationDirectory= does not lift that, so the exception has to be
 # explicit or the probe silently keeps encrypting to the revoked key.
 ReadWritePaths=/etc/vibebar-probe
+InaccessiblePaths=-/etc/vibebar-relay
+InaccessiblePaths=-/var/lib/vibebar-relay
 
 MemoryMax=256M
 TasksMax=32
