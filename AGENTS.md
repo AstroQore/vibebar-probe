@@ -83,8 +83,8 @@ file that may contain unrelated secrets.
 - Fixture paths use `/home/example` or `/Users/example`.
 - Do not commit captures copied from a real machine, even after casual manual
   redaction. Reconstruct the minimum synthetic structure instead.
-- The repository license is not chosen yet. Do not publish or add a license
-  without AQ's explicit decision.
+- The repository is licensed under `AGPL-3.0-only`, matching Vibe Bar. Do not
+  relicense it without AQ's explicit decision.
 
 ## Git workflow
 

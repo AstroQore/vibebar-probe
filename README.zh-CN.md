@@ -23,11 +23,11 @@
 文件，先校验再解压安装：
 
 ```sh
-gh release download v0.2.0 --repo AstroQore/vibebar-probe \
-  --pattern 'vibebar-probe-0.2.0-linux-x86_64.tar.gz*'
-sha256sum -c vibebar-probe-0.2.0-linux-x86_64.tar.gz.sha256
-tar -xzf vibebar-probe-0.2.0-linux-x86_64.tar.gz
-cd vibebar-probe-0.2.0-linux-x86_64
+gh release download v0.2.1 --repo AstroQore/vibebar-probe \
+  --pattern 'vibebar-probe-0.2.1-linux-x86_64.tar.gz*'
+sha256sum -c vibebar-probe-0.2.1-linux-x86_64.tar.gz.sha256
+tar -xzf vibebar-probe-0.2.1-linux-x86_64.tar.gz
+cd vibebar-probe-0.2.1-linux-x86_64
 sudo ./install.sh                  # 默认观察 /root
 # 或：sudo ./install.sh --observe-user example
 ```
@@ -62,9 +62,10 @@ sudo /usr/local/sbin/vibebar-probe-update \
 `/var/lib/vibebar-probe`、原子切换 `current`，并确认服务保持运行；失败时自动切回
 上个版本。纳管凭据和持久化 outbox 不会被更新流程修改。
 
-旧的 `0.1.x` 源码/virtualenv 安装还没有内置更新器。首次升级请运行一次 `0.2.0`
+旧的 `0.1.x` 源码/virtualenv 安装还没有内置更新器。首次升级请运行一次 `0.2.1`
 安装器，把它迁移到不可变二进制目录；原有纳管配置、身份、状态和待发 outbox 都会
-保留。
+保留。迁移只会删除可识别的旧 Python `ExecStart`/`PYTHONPATH` 覆盖，并保留其他
+systemd 设置；遇到不完整或未知覆盖时会拒绝迁移并回滚，交由管理员检查。
 
 ## 本地测试
 
@@ -170,4 +171,6 @@ profile 推导。
 - 不把单机 token 活动误称为账号级订阅额度用量。
 - 不在被采集机器上暴露 SSH 或入站 HTTP 端口。
 
-仓库将公开发布。许可证尚未选定；在 AQ 选定许可证前，默认版权限制仍然适用。
+## 许可证
+
+VibeBar Probe 与 Vibe Bar 一致，采用 [AGPL-3.0-only](LICENSE) 许可证。

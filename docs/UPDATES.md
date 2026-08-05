@@ -55,11 +55,16 @@ the following bounded transaction:
 3. Run `vibebar-probe self-test` without a production config, home directory,
    state database, or network request.
 4. Stop every active `vibebar-probe*.service` unit and create a mode-0600
-   backup of `/var/lib/vibebar-probe`.
-5. Replace `/opt/vibebar-probe/current` with an atomic symlink rename, restart
+   backup of `/var/lib/vibebar-probe`, the previous unit files, and any
+   recognized legacy source-runtime drop-in.
+5. Remove only the recognized legacy Python `ExecStart` and `PYTHONPATH`
+   directives while preserving unrelated drop-in settings. Refuse an
+   incomplete or unfamiliar source-runtime override instead of guessing.
+6. Replace `/opt/vibebar-probe/current` with an atomic symlink rename, restart
    the units, and require them to remain active after the readiness window.
-6. If readiness fails, atomically restore the previous symlink and restart the
-   previous units. The new release remains available for inspection.
+7. If readiness fails, atomically restore the previous symlink, unit files,
+   legacy drop-in, and restart the previous units. The new release remains
+   available for inspection.
 
 Configuration, identities, credentials, facts, and the durable outbox are
 outside every release directory. Updating the executable therefore never

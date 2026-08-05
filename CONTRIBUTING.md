@@ -10,7 +10,8 @@ pull request, run:
 python3 -m venv .venv
 .venv/bin/pip install -e .
 .venv/bin/python -m unittest discover -s tests -v
-bash -n scripts/install.sh scripts/update.sh scripts/package_release.sh
+bash -n scripts/install.sh scripts/update.sh scripts/package_release.sh scripts/migrate-legacy-dropin.sh
+bash tests/test_update_migration.sh
 ```
 
 Fixtures must be synthetic. Do not commit real hostnames, addresses, home

@@ -1,11 +1,13 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "vibebar-probe"
-version = "0.2.0"
+version = "0.2.1"
 description = "Outbound-only encrypted usage probe for Vibe Bar"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42,<47"]
 
