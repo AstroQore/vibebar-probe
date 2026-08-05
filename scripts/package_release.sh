@@ -26,8 +26,10 @@ trap 'rm -rf "$staging"' EXIT
 bundle="$staging/$bundle_name"
 install -d "$bundle/systemd" "$dist"
 install -m 0755 "$binary" "$bundle/vibebar-probe"
+install -m 0644 "$root/LICENSE" "$bundle/LICENSE"
 install -m 0755 "$root/scripts/install.sh" "$bundle/install.sh"
 install -m 0755 "$root/scripts/update.sh" "$bundle/update.sh"
+install -m 0755 "$root/scripts/migrate-legacy-dropin.sh" "$bundle/migrate-legacy-dropin.sh"
 install -m 0644 "$root/deploy/systemd/vibebar-probe.service" "$bundle/systemd/"
 install -m 0644 "$root/deploy/systemd/vibebar-probe@.service" "$bundle/systemd/"
 printf '%s\n' "$version" > "$bundle/VERSION"
@@ -37,8 +39,10 @@ printf 'ingest-v1\n' > "$bundle/PROTOCOL_RANGE"
   cd "$bundle"
   sha256sum \
     vibebar-probe \
+    LICENSE \
     install.sh \
     update.sh \
+    migrate-legacy-dropin.sh \
     systemd/vibebar-probe.service \
     systemd/vibebar-probe@.service > SHA256SUMS
 )

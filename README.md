@@ -32,11 +32,11 @@ assets from the public GitHub Release, verify the archive before extracting,
 then run the bundled installer:
 
 ```sh
-gh release download v0.2.0 --repo AstroQore/vibebar-probe \
-  --pattern 'vibebar-probe-0.2.0-linux-x86_64.tar.gz*'
-sha256sum -c vibebar-probe-0.2.0-linux-x86_64.tar.gz.sha256
-tar -xzf vibebar-probe-0.2.0-linux-x86_64.tar.gz
-cd vibebar-probe-0.2.0-linux-x86_64
+gh release download v0.2.1 --repo AstroQore/vibebar-probe \
+  --pattern 'vibebar-probe-0.2.1-linux-x86_64.tar.gz*'
+sha256sum -c vibebar-probe-0.2.1-linux-x86_64.tar.gz.sha256
+tar -xzf vibebar-probe-0.2.1-linux-x86_64.tar.gz
+cd vibebar-probe-0.2.1-linux-x86_64
 sudo ./install.sh                  # observes /root by default
 # Or: sudo ./install.sh --observe-user example
 ```
@@ -75,8 +75,11 @@ On failure it restores the previous symlink and restarts the previous release.
 It never modifies enrollment credentials or the durable outbox.
 
 An older `0.1.x` source/virtualenv installation has no bundled updater. Run the
-`0.2.0` installer once to migrate it to the immutable binary layout; enrollment
-configuration, identity, state, and pending outbox rows remain in place.
+`0.2.1` installer once to migrate it to the immutable binary layout; enrollment
+configuration, identity, state, and pending outbox rows remain in place. The
+migration removes only the recognized legacy Python `ExecStart`/`PYTHONPATH`
+override and preserves unrelated systemd settings; an unfamiliar partial
+override is rejected and rolled back for manual review.
 
 ## Local test
 
@@ -203,5 +206,6 @@ profiles; it repeats the same hardening and keeps the shared
   subscription quota usage.
 - It does not expose SSH or an inbound HTTP port on observed machines.
 
-The repository is public. No license grant has been selected yet; until AQ
-chooses one, normal copyright restrictions apply.
+## License
+
+VibeBar Probe is licensed under [AGPL-3.0-only](LICENSE), matching Vibe Bar.

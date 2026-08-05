@@ -51,18 +51,13 @@ observe_home="$(readlink -f -- "$observe_home")"
 script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
 bundle_dir="${bundle_dir:-$script_dir}"
 bundle_dir="$(CDPATH= cd -- "$bundle_dir" && pwd -P)"
-for file in vibebar-probe VERSION SHA256SUMS install.sh update.sh \
+for file in vibebar-probe VERSION SHA256SUMS LICENSE install.sh update.sh \
+  migrate-legacy-dropin.sh \
   systemd/vibebar-probe.service systemd/vibebar-probe@.service; do
   [[ -f "$bundle_dir/$file" ]] || { echo "bundle is missing $file" >&2; exit 1; }
 done
 
 install -d -m 0700 /etc/vibebar-probe /var/lib/vibebar-probe
-install -d -m 0755 /usr/local/sbin
-install -m 0755 "$bundle_dir/update.sh" /usr/local/sbin/vibebar-probe-update
-install -m 0644 "$bundle_dir/systemd/vibebar-probe.service" \
-  /etc/systemd/system/vibebar-probe.service
-install -m 0644 "$bundle_dir/systemd/vibebar-probe@.service" \
-  /etc/systemd/system/vibebar-probe@.service
 
 for unit in vibebar-probe.service vibebar-probe@.service; do
   dropin="/etc/systemd/system/${unit}.d"

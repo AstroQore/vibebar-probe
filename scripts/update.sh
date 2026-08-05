@@ -33,7 +33,7 @@ while (($#)); do
 done
 
 [[ ${EUID:-$(id -u)} -eq 0 ]] || { echo "update must run as root" >&2; exit 1; }
-for command in sha256sum install systemctl tar; do
+for command in awk cp grep install mktemp sha256sum stat systemctl tar; do
   command -v "$command" >/dev/null || { echo "required command not found: $command" >&2; exit 1; }
 done
 
@@ -45,7 +45,8 @@ version_file="$bundle_dir/VERSION"
 checksums="$bundle_dir/SHA256SUMS"
 [[ -f "$binary" && ! -L "$binary" ]] || { echo "bundle binary is missing or is a symlink" >&2; exit 1; }
 [[ -f "$version_file" && -f "$checksums" ]] || { echo "bundle metadata is incomplete" >&2; exit 1; }
-for file in update.sh systemd/vibebar-probe.service systemd/vibebar-probe@.service; do
+for file in LICENSE update.sh migrate-legacy-dropin.sh \
+  systemd/vibebar-probe.service systemd/vibebar-probe@.service; do
   [[ -f "$bundle_dir/$file" && ! -L "$bundle_dir/$file" ]] || {
     echo "bundle is missing regular file $file" >&2
     exit 1
@@ -112,6 +113,10 @@ unit_backup="$backup_root/units-$(date -u +%Y%m%dT%H%M%SZ)-${version}"
 install -d -m 0700 "$unit_backup"
 had_default_unit=false
 had_template_unit=false
+default_runtime=/etc/systemd/system/vibebar-probe.service.d/runtime.conf
+template_runtime=/etc/systemd/system/vibebar-probe@.service.d/runtime.conf
+had_default_runtime=false
+had_template_runtime=false
 if [[ -f /etc/systemd/system/vibebar-probe.service ]]; then
   cp -p /etc/systemd/system/vibebar-probe.service "$unit_backup/"
   had_default_unit=true
@@ -119,6 +124,14 @@ fi
 if [[ -f /etc/systemd/system/vibebar-probe@.service ]]; then
   cp -p /etc/systemd/system/vibebar-probe@.service "$unit_backup/"
   had_template_unit=true
+fi
+if [[ -f "$default_runtime" ]]; then
+  cp -p "$default_runtime" "$unit_backup/default-runtime.conf"
+  had_default_runtime=true
+fi
+if [[ -f "$template_runtime" ]]; then
+  cp -p "$template_runtime" "$unit_backup/template-runtime.conf"
+  had_template_runtime=true
 fi
 restore_unit_files() {
   if [[ "$had_default_unit" == true ]]; then
@@ -130,6 +143,12 @@ restore_unit_files() {
     install -m 0644 "$unit_backup/vibebar-probe@.service" /etc/systemd/system/vibebar-probe@.service
   else
     unlink /etc/systemd/system/vibebar-probe@.service 2>/dev/null || true
+  fi
+  if [[ "$had_default_runtime" == true ]]; then
+    cp -p "$unit_backup/default-runtime.conf" "$default_runtime"
+  fi
+  if [[ "$had_template_runtime" == true ]]; then
+    cp -p "$unit_backup/template-runtime.conf" "$template_runtime"
   fi
   systemctl daemon-reload
 }
@@ -147,6 +166,10 @@ if ! install -m 0644 "$bundle_dir/systemd/vibebar-probe.service" \
        /etc/systemd/system/vibebar-probe.service \
    || ! install -m 0644 "$bundle_dir/systemd/vibebar-probe@.service" \
        /etc/systemd/system/vibebar-probe@.service \
+   || ! "$bundle_dir/migrate-legacy-dropin.sh" \
+        "$default_runtime" "/usr/bin/python3 -m vibebar_probe.cli run" \
+   || ! "$bundle_dir/migrate-legacy-dropin.sh" \
+        "$template_runtime" "/usr/bin/python3 -m vibebar_probe.cli --profile %i run" \
    || ! systemctl daemon-reload; then
   restore_unit_files || true
   for unit in "${active_units[@]}"; do systemctl start "$unit" || true; done
