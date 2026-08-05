@@ -38,7 +38,7 @@ jobs:
           dist/vibebar-probe self-test
       - name: Package immutable release bundle
         run: ./scripts/package_release.sh dist/vibebar-probe linux-x86_64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vibebar-probe-linux-x86_64
           path: |
