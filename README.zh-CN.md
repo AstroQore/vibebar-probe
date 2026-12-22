@@ -40,6 +40,8 @@ sudo ./install.sh                  # 默认观察 /root
 
 ```sh
 sudo /opt/vibebar-probe/current/vibebar-probe join --name "Build server"
+# 若安装时指定 --observe-user example，且其 home 为 /home/example：
+# sudo /opt/vibebar-probe/current/vibebar-probe join --name "Build server" --home-directory /home/example
 sudo systemctl enable --now vibebar-probe.service
 sudo systemctl status --no-pager vibebar-probe.service
 sudo /opt/vibebar-probe/current/vibebar-probe status
@@ -58,7 +60,7 @@ sudo /usr/local/sbin/vibebar-probe-update \
 `/var/lib/vibebar-probe`、原子切换 `current`，并确认服务保持运行；失败时自动切回
 上个版本。纳管凭据和持久化 outbox 不会被更新流程修改。
 
-旧的 `0.1.x` 源码/virtualenv 安装还没有内置更新器。首次升级请运行一次 `0.2.1`
+旧的 `0.1.x` 源码/virtualenv 安装还没有内置更新器。首次升级请运行一次 `0.3.0`
 安装器，把它迁移到不可变二进制目录；原有纳管配置、身份、状态和待发 outbox 都会
 保留。迁移只会删除可识别的旧 Python `ExecStart`/`PYTHONPATH` 覆盖，并保留其他
 systemd 设置；遇到不完整或未知覆盖时会拒绝迁移并回滚，交由管理员检查。
@@ -86,7 +88,7 @@ v1 已冻结，在已纳管机器上继续使用原配置与 outbox。
 互不相同。
 
 ```sh
-vibebar-probe join --profile team2 --name "Build server"
+sudo /opt/vibebar-probe/current/vibebar-probe join --profile team2 --name "Build server"
 sudo systemctl enable --now vibebar-probe@team2
 ```
 

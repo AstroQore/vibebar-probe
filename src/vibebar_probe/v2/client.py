@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as ScanTimeout
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,12 +55,13 @@ class Relay:
             response = connection.getresponse()
             data = response.read((8 << 20) + 1)
             wire.require(len(data) <= 8 << 20, "response_size")
-            try:
-                body = json.loads(data)
-            except ValueError:
-                body = {}
             if not 200 <= response.status < 300:
+                try:
+                    body = json.loads(data)
+                except ValueError:
+                    body = {}
                 raise RelayError(response.status, body if isinstance(body, dict) else {})
+            body = wire.parse(data)
             wire.require(isinstance(body, dict) and bool(body), "invalid_response")
             return body
         except (OSError, http.client.HTTPException) as exc:
@@ -104,8 +106,11 @@ def follow(relay, identity, pin, cursor, save):
         next_cursor = page["next_after"]
         wire.string(next_cursor)
         for change in page["changes"]:
-            if change["type"] == "roster":
-                observe(pin, identity["workspace"], change["object"])
+            wire.shape(change, ("type", "object", "sequence", "ordinal"))
+            wire.integer(change["sequence"], 1)
+            wire.integer(change["ordinal"])
+            wire.require(change["type"] == "roster", "invalid_feed")
+            observe(pin, identity["workspace"], change["object"])
         wire.require(page["drained"] or next_cursor != cursor, "stuck_cursor")
         save(pin, next_cursor)
         if page["drained"]:
@@ -126,17 +131,20 @@ def require_writer(snapshot, identity, device):
 def settings(config_path):
     """Read only local scanner settings and the prior enrollment's public id."""
     try:
-        raw = json.loads(Path(config_path).read_text())
-    except FileNotFoundError:
-        raw = {}
-    prior = str(UUID(raw["device_id"])) if raw.get("schema") == 1 and raw.get("device_id") else None
-    tier = raw.get("codex_service_tier")
-    return {
-        "home_directory": os.path.abspath(os.path.expanduser(raw.get("home_directory", "~"))),
-        "codex_service_tier": tier if tier in ("standard", "fast") else None,
-        "scan_interval_seconds": max(15, min(60, int(raw.get("scan_interval_seconds", 60)))),
-        "prior": prior,
-    }
+        try:
+            raw = json.loads(Path(config_path).read_text())
+        except FileNotFoundError:
+            raw = {}
+        prior = str(UUID(raw["device_id"])) if raw.get("schema") == 1 and raw.get("device_id") else None
+        tier = raw.get("codex_service_tier")
+        return {
+            "home_directory": os.path.abspath(os.path.expanduser(raw.get("home_directory", "~"))),
+            "codex_service_tier": tier if tier in ("standard", "fast") else None,
+            "scan_interval_seconds": max(15, min(60, int(raw.get("scan_interval_seconds", 60)))),
+            "prior": prior,
+        }
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        raise wire.Rejected("configuration_error") from exc
 
 
 def join(local, invitation, name, config_path, announce=print, pause=time.sleep, home_directory=None):
@@ -144,8 +152,17 @@ def join(local, invitation, name, config_path, announce=print, pause=time.sleep,
     pairing = wire.b64(invite["pairing_id"])
     identity = local.get("identity")
     if identity is not None and identity["pairing"] != pairing:
-        wire.require(local.get("join_error") in ("pairing_expired", "slot_taken", "not_found"),
-                     "different_pairing")
+        if local.get("joined") and local.get("status") != "revoked":
+            try:
+                Writer(local).sync()
+            except RelayError as exc:
+                wire.require(exc.status == 401, "different_pairing")
+            except wire.Rejected as exc:
+                wire.require(exc.code == "revoked", "different_pairing")
+            else:
+                raise wire.Rejected("different_pairing")
+            with local.db:
+                local.set("status", "revoked")
         identity = None
     if identity is None:
         scan = settings(config_path)
@@ -158,8 +175,16 @@ def join(local, invitation, name, config_path, announce=print, pause=time.sleep,
             "record_secret": wire.b64(secrets.token_bytes(32)), "settings": scan,
         }
         with local.db:
+            if local.get("status") == "revoked":
+                switched = local.get("last_commit") is not None
+                if switched:
+                    # Never reactivate the legacy producer for a previous cutover.
+                    identity["settings"]["prior"] = None
+                    local.set("legacy_retired", True)
+                for table in ("sources", "locations", "events", "dirty", "desired", "published", "pending"):
+                    local.db.execute(f"DELETE FROM {table}")
+            local.db.execute("DELETE FROM meta WHERE key != 'legacy_retired'")
             local.set("identity", identity)
-            local.set("join_error", None)
     wire.require(all(identity[key] == invite[field] for key, field in (
         ("workspace", "workspace"), ("relay", "relay"), ("genesis", "genesis_hash")
     )), "different_pairing")
@@ -175,39 +200,39 @@ def join(local, invitation, name, config_path, announce=print, pause=time.sleep,
         "agreement": wire.point(private(identity["agreement"])),
         "token": wire.token_hash(wire.unb64(identity["token"], 32)),
     }
+    def read_accept():
+        try:
+            slot = relay.request("GET", path + "/accept")
+        except RelayError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return handshake.open_slot(*slot_args, "accept", slot)
+
     accept = local.get("accept")
     if accept is None:
         try:
-            try:
-                relay.request("PUT", path + "/join",
-                              raw=wire.canonical(handshake.seal_slot(*slot_args, "join", request)))
-            except RelayError as exc:
-                if exc.code != "slot_taken":
-                    raise
-                # A retry may be resuming its own slot after an interrupted PUT.
+            relay.request("PUT", path + "/join",
+                          raw=wire.canonical(handshake.seal_slot(*slot_args, "join", request)))
+        except RelayError as exc:
+            if exc.code != "slot_taken":
+                raise
+            accept = read_accept()
+            if accept is None:
                 with_slot = relay.request("GET", path + "/join")
                 try:
                     same = handshake.open_slot(*slot_args, "join", with_slot) == request
                 except wire.Rejected:
                     same = False
                 wire.require(same, "slot_taken")
+        if accept is None:
             announce("Pairing check: " + handshake.check_digits(request))
-            while accept is None:
-                try:
-                    slot = relay.request("GET", path + "/accept")
-                except RelayError as exc:
-                    if exc.status != 404:
-                        raise
-                    pause(2)
-                    continue
-                accept = handshake.open_slot(*slot_args, "accept", slot)
-                with local.db:
-                    local.set("accept", accept)
-        except (RelayError, wire.Rejected) as exc:
-            if exc.code in ("pairing_expired", "slot_taken", "not_found"):
-                with local.db:
-                    local.set("join_error", exc.code)
-            raise
+        while accept is None:
+            accept = read_accept()
+            if accept is None:
+                pause(2)
+        with local.db:
+            local.set("accept", accept)
     pin = roster.RosterPin(identity["genesis"])
     # The first authenticated request may consume the slot. Its opened value
     # already lives on disk, so a crash can restart this verification safely.
@@ -229,9 +254,13 @@ def join(local, invitation, name, config_path, announce=print, pause=time.sleep,
 
 def status(local):
     chain = local.get("chain", [])
+    legacy = local.get("migration_v1", {})
+    state = local.get("status", "pairing_pending" if local.get("legacy_retired") else "not_configured")
     return {"protocol_version": 2, "device_id": local.get("joined"),
+            "events_skipped": local.get("events_skipped", 0),
+            **{f"v1_{key}": value for key, value in legacy.items()},
             "roster_version": chain[-1]["version"] if chain else None,
-            "last_commit_at": local.get("last_commit"), "state": local.get("status", "not_configured")}
+            "last_commit_at": local.get("last_commit"), "state": state}
 
 
 def read_status(state):
@@ -248,9 +277,24 @@ def read_status(state):
                 for key in ("signing", "agreement"):
                     private(identity[key])
             return result
-    except (OSError, ValueError, KeyError, sqlite3.Error):
-        return {"protocol_version": 2, "device_id": None, "roster_version": None,
-                "last_commit_at": None, "state": "keys_unavailable"}
+    except sqlite3.Error as exc:
+        failure = sqlite_status(exc)
+    except wire.Rejected as exc:
+        failure = "keys_unavailable" if exc.code == "keys_unavailable" else "protocol_error"
+    except (OSError, KeyError, ValueError):
+        failure = "keys_unavailable"
+    return {"protocol_version": 2, "device_id": None, "roster_version": None,
+            "last_commit_at": None, "state": failure}
+
+
+def sqlite_status(exc):
+    code = getattr(exc, "sqlite_errorcode", 0) or 0
+    if (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(exc) in (
+        "database is locked", "database table is locked"
+    ):
+        return "state_busy"
+    return "state_error"
+
 
 
 @contextmanager
@@ -300,7 +344,7 @@ class Writer:
         follow(self.relay, self.identity, self.pin, self.local.get("cursor", "0"), save)
         require_writer(self.pin.latest, self.identity, self.device)
 
-    def prepare(self, collection, items):
+    def prepare(self, collection, items, *, complete=True):
         previous = self.local.get("head:" + collection)
         number = previous["head"] + 1 if previous else 1
         ring = roster.generations(self.pin.latest)[collection]
@@ -314,7 +358,7 @@ class Writer:
         ]
         count, checksum = digest(self.local, collection, changes)
         head = dict(scope, previous=records.head_hash(previous) if previous else None,
-                    base=previous["base"] if previous else 0, complete=True, count=count, digest=checksum,
+                    base=previous["base"] if previous else 0, complete=complete, count=count, digest=checksum,
                     roster=self.pin.latest["version"], roster_hash=roster.name(self.pin.latest))
         head["signature"] = wire.sign(self.signing, records.HEAD, head)
         raw = wire.canonical({"head": head, "records": changes})
@@ -322,6 +366,8 @@ class Writer:
         with self.local.db:
             self.local.db.execute("INSERT OR REPLACE INTO pending VALUES (?, ?, ?)",
                                   (collection, raw, wire.canonical(items)))
+            if collection == "usage":
+                self.local.set("usage_rejected_507", False)
 
     def send(self, collection):
         pending = self.local.db.execute("SELECT raw, plaintext FROM pending WHERE collection = ?",
@@ -331,8 +377,8 @@ class Writer:
         raw, plaintext = pending
         body = wire.parse(raw)
         head = body["head"]
-        first_device = collection == "device" and head["head"] == 1
-        if first_device:
+        first_commit = self.local.get("last_commit") is None
+        if first_commit:
             # A lost response leaves cutover ambiguous. Fence v1 until an
             # exact retry establishes whether the Relay accepted the marker.
             with self.local.db:
@@ -340,7 +386,7 @@ class Writer:
         try:
             reply = workspace_request(self.relay, self.identity, "POST", "commits", raw)
         except RelayError as exc:
-            if first_device and (exc.status == 507 or exc.code == "stale_generation"):
+            if first_commit and (exc.status == 507 or exc.code == "stale_generation"):
                 with self.local.db:
                     self.local.set("cutover_pending", False)
             if exc.status == 409 and exc.code == "stale_generation":
@@ -350,19 +396,23 @@ class Writer:
                     items = wire.parse(plaintext)
                     if collection == "device":
                         items[0][1]["roster"] = self.pin.latest["version"]
-                    self.prepare(collection, items)
+                    self.prepare(collection, items, complete=head["complete"])
                 return False
             if exc.status == 409 and exc.code == "head_conflict":
                 # Even a valid signature cannot establish that this local
                 # writer created an unknown head (a cloned identity can sign).
                 raise wire.Rejected("identity_in_use") from exc
             if exc.status == 507:
+                if collection == "usage":
+                    with self.local.db:
+                        self.local.set("usage_rejected_507", True)
                 return False
             raise
         wire.require(reply.get("head") == head["head"] and reply.get("hash") == records.head_hash(head),
                      "invalid_receipt")
         with self.local.db:
-            for (identifier, payload), record in zip(wire.parse(plaintext), body["records"]):
+            items = wire.parse(plaintext)
+            for (identifier, payload), record in zip(items, body["records"]):
                 key, part = record_entry(record)
                 checksum = wire.sha(wire.canonical(payload)) if payload is not None else None
                 self.local.db.execute("INSERT OR REPLACE INTO published VALUES (?, ?, ?, ?, ?)",
@@ -371,9 +421,15 @@ class Writer:
                     self.local.db.execute("DELETE FROM desired WHERE id = ? AND body IS NULL", (identifier,))
             self.local.set("head:" + collection, head)
             self.local.set("last_commit", timestamp())
+            self.local.set("cutover_pending", False)
             if collection == "device":
                 self.local.set("heartbeat", int(time.time()))
-                self.local.set("cutover_pending", False)
+            if collection == "usage":
+                self.local.set("usage_rejected_507", False)
+                if self.local.get("migration_floor") and not self.local.get("cutover_hour"):
+                    hours = [payload["hour"] for _, payload in items if payload is not None]
+                    if hours:
+                        self.local.set("cutover_hour", min(hours))
             self.local.db.execute("DELETE FROM pending WHERE collection = ?", (collection,))
         return True
 
@@ -398,53 +454,121 @@ class Writer:
         self.prepare("device", [["device", payload]])
         return self.send("device")
 
-    def cycle(self):
+    def service_heartbeat(self, sources, *, force=False):
         now = int(time.time())
+        if not force and now - self.local.get("heartbeat", 0) < INTERVAL - 60:
+            return True
+        pending = self.local.db.execute("SELECT 1 FROM pending WHERE collection = 'device'").fetchone()
+        return self.send("device") if pending else self.heartbeat(sources, now)
+
+    def scan(self, config, *, allow_heartbeat=True):
+        def collect():
+            with Local(self.local.path) as scan_state:
+                return UsageScanner(config, self.secret, scan_state.register_source, v2=True).scan()
+
+        sources = self.local.get("sources", {})
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            task = worker.submit(collect)
+            while True:
+                try:
+                    return task.result(timeout=10)
+                except ScanTimeout:
+                    if task.done():
+                        raise
+                    if allow_heartbeat and (self.local.get("heartbeat") or time.monotonic() - started >= 10):
+                        self.service_heartbeat(sources)
+
+    def retry_usage(self):
+        if self.local.get("usage_rejected_507"):
+            # An explicit rejection establishes the old bytes were never
+            # accepted. The desired ledger still holds the positive updates.
+            deletions, complete = usage_batch(self.local.changed_usage(deletions_only=True))
+            if deletions:
+                previous = self.local.get("head:usage")
+                self.prepare("usage", deletions, complete=complete and (not previous or previous["complete"]))
+        return self.send("usage")
+
+    def cycle(self):
         config = SimpleNamespace(**self.identity["settings"])
-        if config.prior and self.local.get("cutover_hour") is None:
-            with self.local.db:
-                self.local.set("cutover_hour", utc_hour(now))
-        cutoff = max(self.local.get("cutover_hour", ""), utc_hour(now - 400 * 86400))
-        scanner = UsageScanner(config, self.secret, self.local.register_source, v2=True)
-        result = scanner.scan()
-        self.local.ingest(result.facts, cutoff)
+        migrating = bool(config.prior and not self.local.get("head:device"))
+        relay_error = None
+        try:
+            self.sync()
+        except wire.Rejected as exc:
+            if exc.code != "relay_unreachable":
+                raise
+            relay_error = exc
+        if not migrating and self.local.get("heartbeat") and relay_error is None:
+            self.service_heartbeat(self.local.get("sources", {}))
+        result = self.scan(config, allow_heartbeat=not migrating and relay_error is None)
+        now = int(time.time())
+        floor = self.local.get("migration_floor") or self.local.get("cutover_hour") or (utc_hour(now) if migrating else "")
+        cutoff = max(floor, utc_hour(now - 400 * 86400))
+        skipped = result.skipped_events + self.local.ingest(result.facts, cutoff)
         sources = {HARNESSES[tool]: value for tool, value in result.statuses.items()}
-        if any(fact.total_only_tokens is not None for fact in result.facts):
+        grok = [fact.total_only_tokens for fact in result.facts if fact.tool == "grok"]
+        if grok and all(total is not None for total in grok):
             sources["grokBuild"] = "unsupported"
-        self.sync()
-        device_ready = self.send("device")
-        if device_ready and now - self.local.get("heartbeat", 0) >= INTERVAL - config.scan_interval_seconds:
-            device_ready = self.heartbeat(sources, now)
-        # Publish the replacement marker before any overlapping v2 usage.
-        if self.local.get("head:device") is None:
-            return "commit_deferred"
-        if not self.send("usage"):
+        with self.local.db:
+            self.local.set("sources", sources)
+            self.local.set("events_skipped", skipped)
+        if relay_error:
+            raise relay_error
+
+        device_ready = True if migrating else self.service_heartbeat(sources)
+        if not self.retry_usage():
             return "commit_deferred"
 
         # Keep daemon cycles bounded, including after a large initial replay.
         for _ in range(8):
-            batch, size = [], 0
-            for identifier, payload, length in self.local.changed_usage():
-                if batch and (size + length > 2_500_000 or len(batch) == 128):
-                    break
-                batch.append([identifier, payload])
-                size += length
-            if not batch:
+            batch, complete = usage_batch(self.local.changed_usage())
+            previous = self.local.get("head:usage")
+            if not batch and (not previous or previous["complete"]):
+                if migrating:
+                    if not self.local.get("cutover_hour"):
+                        return "migration_waiting_for_usage"
+                    device_ready = self.service_heartbeat(sources, force=True)
                 return "current" if device_ready else "commit_deferred"
-            self.prepare("usage", batch)
+            if migrating and not self.local.get("migration_floor"):
+                with self.local.db:
+                    self.local.set("migration_floor", floor)
+            self.prepare("usage", batch, complete=complete)
             if not self.send("usage"):
                 return "commit_deferred"
-        return "current"
+            if not migrating:
+                device_ready = self.service_heartbeat(sources) and device_ready
+        return "commit_deferred" if migrating else "current"
 
 
-def run_cycle(local):
+def usage_batch(changed):
+    batch, size = [], 0
+    for identifier, payload, length in changed:
+        if batch and (size + length > 2_500_000 or len(batch) == 128):
+            # Keep the last verified view until all parts of the hour are in.
+            return batch, identifier.rsplit("/", 1)[0] != batch[-1][0].rsplit("/", 1)[0]
+        batch.append([identifier, payload])
+        size += length
+    return batch, True
+
+
+def run_cycle(local, drain=None):
+    extra = {}
     if local.get("status") not in STOPPED:
         try:
-            state = Writer(local).cycle()
+            identity = local.get("identity") or {}
+            prior = identity.get("settings", {}).get("prior")
+            if prior and not local.get("last_commit") and not local.get("cutover_pending"):
+                extra = drain() if drain is not None else {"outbox_pending": 1}
+            if extra.get("outbox_pending") or extra.get("unbatched_operations") or extra.get("drain_error"):
+                state = "migration_waiting_for_v1"
+            else:
+                state = Writer(local).cycle()
         except RelayError as exc:
             state = "revoked" if exc.status == 401 else "relay_unreachable" if exc.status >= 500 else "relay_rejected"
         except wire.Rejected as exc:
-            state = exc.code if exc.code in STOPPED | {"relay_unreachable"} else "protocol_error"
+            state = exc.code if exc.code in STOPPED | {"relay_unreachable", "configuration_error"} else "protocol_error"
         with local.db:
             local.set("status", state)
+            local.set("migration_v1", extra)
     return status(local)

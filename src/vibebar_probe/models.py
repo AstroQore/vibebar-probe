@@ -32,6 +32,7 @@ class UsageFact:
     portable_id: str | None = None
     session_pseudonym: str | None = None
     cache_creation_1h_tokens: int = 0
+    request_status: str | None = None
 
     def __post_init__(self) -> None:
         token_counts = (
@@ -108,3 +109,4 @@ class ScanResult:
     facts: tuple[UsageFact, ...]
     sources: tuple[SourceObservation, ...]
     statuses: dict[str, str]
+    skipped_events: int = 0

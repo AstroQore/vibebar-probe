@@ -1,18 +1,27 @@
 """Probe entry points against synthetic state and a disposable loopback Relay."""
 
+import io
 import json
+import sqlite3
+import time
+from contextlib import closing, redirect_stdout
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
+from unittest.mock import patch
 
+from vibebar_probe import cli
+from vibebar_probe.config import ProbeConfig
+from vibebar_probe.identity import create_identity
 from vibebar_probe.state import ProbeState
+from vibebar_probe.transport import UploadResult
 from vibebar_probe.v2 import client, roster, wire
 from vibebar_probe.v2.local import Local, database_path, identity_lock
 from vibebar_probe.v2.payloads import hour_records
@@ -76,7 +85,7 @@ class WriterTests(unittest.TestCase):
 
 @unittest.skipUnless(RELAY and PROTOCOL, "set VIBEBAR_RELAY_SOURCE and VIBEBAR_PROTOCOL_SOURCE")
 class RelayIntegrationTests(unittest.TestCase):
-    def test_join_publish_retry_rotate_revoke(self):
+    def test_expired_accept_migration_order_retry_rotate_revoke(self):
         import jsonschema
 
         protocol = Path(PROTOCOL)
@@ -109,10 +118,11 @@ class RelayIntegrationTests(unittest.TestCase):
                         legacy.connection.execute(
                             "INSERT INTO outbox VALUES (1, ?, 1, NULL, 0, 1, NULL)", ('{"synthetic":true}',)
                         )
+                    legacy._set_metadata("next_sequence", "2")
+                    legacy.connection.commit()
                     old_rows = [tuple(row) for row in legacy.connection.execute("SELECT * FROM outbox")]
                 finally:
                     legacy.close()
-                old_database = state.read_bytes()
                 config = root / "config.json"
                 home = root / "home/example"
                 prior = str(uuid4())
@@ -147,12 +157,15 @@ class RelayIntegrationTests(unittest.TestCase):
                         text=True, capture_output=True, timeout=30,
                     ).stdout
 
+                with closing(sqlite3.connect(relay.db)) as connection, connection:
+                    connection.execute("UPDATE v2_pairings SET expires = ?", (int(time.time()) - 60,))
+                self.assertEqual(relay.request("GET", slot + "/join")[0], 410)
+                self.assertEqual(relay.request("GET", slot + "/accept")[0], 200)
                 joined = command("join", code)
-                self.assertIn(reference_handshake.check_digits(opened), joined)
                 self.assertEqual(json.loads(joined.splitlines()[-1])["device_id"], owner)
                 with Local(db_path) as local:
                     self.assertEqual(local.get("identity"), saved)
-                self.assertEqual(relay.request("GET", slot + "/accept")[0], 404)
+                self.assertEqual(relay.request("GET", slot + "/accept")[0], 410)
 
                 path = home / ".codex/sessions/synthetic.jsonl"
                 path.parent.mkdir(parents=True)
@@ -160,11 +173,43 @@ class RelayIntegrationTests(unittest.TestCase):
                 path.write_text("\n".join(json.dumps(line) for line in (
                     {"type": "session_meta", "payload": {"id": "synthetic-private-session",
                                                         "cwd": "/home/example/synthetic-project"}},
+                    {"type": "event_msg", "timestamp": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+                     "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 12}}}},
                     {"type": "token_usage_record", "timestamp": now, "payload": {
                         "response_id": "synthetic-response", "model": "synthetic-model",
                         "usage": {"input_tokens": 12, "cached_input_tokens": 2, "output_tokens": 3}}},
                 )) + "\n")
-                summary = json.loads(command("run-once"))
+                identity_path = root / "probe-identity.json"
+                create_identity(str(identity_path))
+                legacy_config = ProbeConfig(scenario.workspace, prior, relay.address, "synthetic" * 4,
+                    wire.unb64(wire.point(client.private(client.scalar())), 65), 1, "synthetic",
+                    "Synthetic Probe", str(home), None, 60, 30)
+                uploads = []
+                def deliver(legacy):
+                    rows = legacy.ready_outbox()
+                    for row in rows:
+                        uploads.append(row.sequence)
+                        legacy.mark_delivered(row.sequence)
+                    return UploadResult(len(rows), 0, 0)
+
+                args = cli.parse_arguments(["run-once", "--state", str(state),
+                    "--config", str(config), "--identity", str(identity_path)])
+                output = io.StringIO()
+                with patch.object(cli, "load_config", return_value=legacy_config), patch.object(cli, "RelayClient") as uploader:
+                    uploader.return_value.upload_ready.return_value = UploadResult(0, 1, 0)
+                    with redirect_stdout(output):
+                        cli._run(args, db_path)
+                    self.assertEqual(json.loads(output.getvalue())["state"], "migration_waiting_for_v1")
+                    self.assertFalse(any(change["type"] == "head" for change in scenario.feed(full.token)["changes"]))
+                    uploader.return_value.upload_ready.side_effect = deliver
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        cli._run(args, db_path)
+                self.assertIn(1, uploads)
+                summary = json.loads(output.getvalue())
+                heads = [change["object"]["collection"] for change in scenario.feed(full.token)["changes"]
+                         if change["type"] == "head"]
+                self.assertEqual(heads, ["usage", "device"])
                 self.assertEqual(summary["state"], "current")
                 self.assertIsNotNone(json.loads(command("status"))["last_commit_at"])
                 views = full.sync(limit=2)
@@ -223,10 +268,11 @@ class RelayIntegrationTests(unittest.TestCase):
                 scenario.revoke(full, source)
                 self.assertEqual(json.loads(command("run-once"))["state"], "revoked")
                 self.assertEqual(json.loads(command("status"))["state"], "revoked")
-                self.assertEqual(state.read_bytes(), old_database)
                 legacy = ProbeState(str(state))
                 try:
-                    self.assertEqual([tuple(row) for row in legacy.connection.execute("SELECT * FROM outbox")], old_rows)
+                    self.assertEqual(legacy.status()["outbox_pending"], 0)
+                    preserved = legacy.connection.execute("SELECT sequence, envelope_json FROM outbox WHERE sequence = 1").fetchone()
+                    self.assertEqual(tuple(preserved), old_rows[0][:2])
                 finally:
                     legacy.close()
             finally:

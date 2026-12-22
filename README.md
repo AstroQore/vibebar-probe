@@ -50,6 +50,8 @@ the private prompt, compare the six-digit checks, and approve the writer on the 
 
 ```sh
 sudo /opt/vibebar-probe/current/vibebar-probe join --name "Build server"
+# For --observe-user example with home /home/example:
+# sudo /opt/vibebar-probe/current/vibebar-probe join --name "Build server" --home-directory /home/example
 sudo systemctl enable --now vibebar-probe.service
 sudo systemctl status --no-pager vibebar-probe.service
 sudo /opt/vibebar-probe/current/vibebar-probe status
@@ -71,7 +73,7 @@ On failure it restores the previous symlink and restarts the previous release.
 It never modifies enrollment credentials or the durable outbox.
 
 An older `0.1.x` source/virtualenv installation has no bundled updater. Run the
-`0.2.1` installer once to migrate it to the immutable binary layout; enrollment
+`0.3.0` installer once to migrate it to the immutable binary layout; enrollment
 configuration, identity, state, and pending outbox rows remain in place. The
 migration removes only the recognized legacy Python `ExecStart`/`PYTHONPATH`
 override and preserves unrelated systemd settings; an unfamiliar partial
@@ -107,7 +109,7 @@ fact ledger, outbox, and systemd instance, so two workspaces never see the same
 probe identity.
 
 ```sh
-vibebar-probe join --profile team2 --name "Build server"
+sudo /opt/vibebar-probe/current/vibebar-probe join --profile team2 --name "Build server"
 sudo systemctl enable --now vibebar-probe@team2
 ```
 

@@ -5,6 +5,7 @@ import os
 import sqlite3
 import stat
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 from . import wire
@@ -40,6 +41,7 @@ class Local:
             wire.require(stat.S_ISREG(mode) and mode & 0o077 == 0, "keys_unavailable")
         finally:
             os.close(descriptor)
+        self.path = path
         self.db = sqlite3.connect(path)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -47,6 +49,12 @@ class Local:
                 key TEXT PRIMARY KEY, identity TEXT NOT NULL, size INTEGER NOT NULL,
                 generation INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS source_identity ON sources(identity);
+            CREATE TABLE IF NOT EXISTS locations (path_key TEXT PRIMARY KEY, source TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS event_sources (
+                event_key TEXT PRIMARY KEY, source TEXT NOT NULL, generation INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS event_source_idx ON event_sources(source, generation);
             CREATE TABLE IF NOT EXISTS events (
                 key TEXT PRIMARY KEY, harness TEXT NOT NULL, hour TEXT NOT NULL,
                 parser INTEGER NOT NULL, body BLOB NOT NULL
@@ -84,32 +92,69 @@ class Local:
         self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, wire.canonical(value)))
 
     def register_source(self, source):
+        path_key = source.source_key
+        located = self.db.execute("SELECT source FROM locations WHERE path_key = ?", (path_key,)).fetchone()
+        existing = self.db.execute(
+            "SELECT key FROM sources WHERE identity = ? ORDER BY key LIMIT 1", (source.file_identity,)
+        ).fetchone()
+        key = existing[0] if existing else located[0] if located else path_key
+        if not existing and not located and self.db.execute("SELECT 1 FROM sources WHERE key = ?", (key,)).fetchone():
+            key = wire.b64(wire.sha(wire.fields(path_key, source.file_identity)))
         row = self.db.execute(
-            "SELECT identity, size, generation FROM sources WHERE key = ?", (source.source_key,)
+            "SELECT identity, size, generation FROM sources WHERE key = ?", (key,)
         ).fetchone()
         generation = 1
-        if row:
-            identity, size, previous = row
-            generation = previous + (identity != source.file_identity or source.size < size)
-        self.db.execute("INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?)",
-                        (source.source_key, source.file_identity, source.size, generation))
-        return generation
+        with self.db:
+            if row:
+                identity, size, previous = row
+                generation = previous + (identity != source.file_identity or source.size < size)
+            if located and located[0] != key:
+                self.drop_source(located[0], None)
+            if row and generation != row[2]:
+                self.drop_source(key, None)
+            self.db.execute("INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?)",
+                            (key, source.file_identity, source.size, generation))
+            self.db.execute("DELETE FROM locations WHERE source = ? AND path_key != ?", (key, path_key))
+            self.db.execute("INSERT OR REPLACE INTO locations VALUES (?, ?)", (path_key, key))
+        return replace(source, source_key=key), generation
+
+    def drop_source(self, source, keep):
+        for event_key, harness, hour in self.db.execute(
+            """SELECT events.key, harness, hour FROM events JOIN event_sources
+               ON events.key = event_sources.event_key WHERE source = ?""", (source,)
+        ).fetchall():
+            if keep is not None and event_key in keep:
+                continue
+            self.db.execute("INSERT OR IGNORE INTO dirty VALUES (?, ?)", (harness, hour))
+            self.db.execute("DELETE FROM events WHERE key = ?", (event_key,))
+            self.db.execute("DELETE FROM event_sources WHERE event_key = ?", (event_key,))
 
     def ingest(self, facts, cutoff):
+        skipped, codex_keys = 0, {}
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT harness, hour FROM events WHERE hour < ?",
                             (cutoff,))
             self.db.execute("DELETE FROM events WHERE hour < ?", (cutoff,))
+            self.db.execute("DELETE FROM event_sources WHERE event_key NOT IN (SELECT key FROM events)")
             for fact in facts:
                 # v2 has no total-only counter. Do not invent input/output attribution.
                 if fact.total_only_tokens is not None:
                     continue
-                value = event(fact)
-                hour = utc_hour(value["t"])
+                try:
+                    value = event(fact)
+                    body = wire.canonical(value)
+                    hour = utc_hour(value["t"])
+                except (ValueError, OverflowError, OSError):
+                    skipped += 1
+                    continue
+                if fact.tool == "codex":
+                    codex_keys.setdefault(fact.source_key, set()).add(fact.event_key)
                 if hour < cutoff:
                     continue
                 harness = HARNESSES[fact.tool]
-                row = (harness, hour, fact.parser_version, wire.canonical(value))
+                row = (harness, hour, fact.parser_version, body)
+                self.db.execute("INSERT OR REPLACE INTO event_sources VALUES (?, ?, ?)",
+                                (fact.event_key, fact.source_key, fact.source_generation))
                 previous = self.db.execute(
                     "SELECT harness, hour, parser, body FROM events WHERE key = ?", (fact.event_key,)
                 ).fetchone()
@@ -119,6 +164,8 @@ class Local:
                     self.db.execute("INSERT OR IGNORE INTO dirty VALUES (?, ?)", previous[:2])
                 self.db.execute("INSERT OR IGNORE INTO dirty VALUES (?, ?)", row[:2])
                 self.db.execute("INSERT OR REPLACE INTO events VALUES (?, ?, ?, ?, ?)", (fact.event_key, *row))
+            for source, keep in codex_keys.items():
+                self.drop_source(source, keep)
         for harness, hour in self.db.execute("SELECT harness, hour FROM dirty").fetchall():
             with self.db:
                 existing = {row[0] for row in self.db.execute(
@@ -136,12 +183,15 @@ class Local:
                 self.db.executemany("UPDATE desired SET body = NULL, payload_hash = NULL WHERE id = ?", [(key,) for key in existing])
                 self.db.execute("DELETE FROM dirty WHERE harness = ? AND hour = ?", (harness, hour))
 
-    def changed_usage(self):
+        return skipped
+
+    def changed_usage(self, *, deletions_only=False):
         rows = self.db.execute("""
             SELECT desired.id, desired.body FROM desired
             LEFT JOIN published ON published.collection = 'usage' AND desired.id = published.id
             WHERE desired.payload_hash IS NOT published.payload_hash
+              AND (NOT ? OR desired.body IS NULL)
             ORDER BY desired.hour, desired.harness, desired.id
-        """)
+        """, (deletions_only,))
         for identifier, body in rows:
             yield identifier, wire.parse(body) if body is not None else None, len(body or b"")

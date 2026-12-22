@@ -58,6 +58,14 @@ version="$(tr -d '\r\n' < "$version_file")"
   echo "invalid bundle version" >&2
   exit 1
 }
+warn_legacy_rollback() {
+  case "$1" in
+    0.0.*|0.1.*|0.2.*)
+      echo "Warning: Probe $1 resumes v1 uploads. After v2 cutover, readers ignore those uploads from the replacement hour onward. Keep a v2-capable release on migrated machines." >&2
+      ;;
+  esac
+}
+warn_legacy_rollback "$version"
 expected="$(awk '$2 == "vibebar-probe" { print $1 }' "$checksums")"
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid SHA256SUMS" >&2; exit 1; }
 actual="$(sha256sum "$binary" | awk '{print $1}')"
@@ -200,6 +208,8 @@ if [[ "$healthy" != true ]]; then
   for unit in "${active_units[@]}"; do systemctl stop "$unit" || true; done
   restore_unit_files || true
   if [[ -n "$previous" ]]; then
+    previous_version="$("$previous/vibebar-probe" version 2>/dev/null || true)"
+    warn_legacy_rollback "$previous_version"
     rollback_link="$install_root/.current.rollback.$$"
     ln -s "$previous" "$rollback_link"
     mv -Tf "$rollback_link" "$current_link"

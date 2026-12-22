@@ -143,6 +143,8 @@ def _cycle(
     identity_path: str,
     state: ProbeState,
     follower: CoreKeyFollower | None = None,
+    *,
+    prune: bool = True,
 ) -> tuple[ProbeConfig, dict[str, object]]:
     """Run one scan/enqueue/upload cycle; return the configuration to reuse.
 
@@ -164,7 +166,7 @@ def _cycle(
         last_scan_at=scanned_at,
     )
     upload = RelayClient(config).upload_ready(state)
-    pruned = state.prune(config.replay_days)
+    pruned = state.prune(config.replay_days) if prune else {"outbox": 0, "operations": 0}
     return config, {
         "sources": result.statuses,
         "facts_observed": len(result.facts),
@@ -246,6 +248,7 @@ def main() -> None:
     if args.command == "join":
         invitation = args.code or getpass.getpass("VB2 pairing code: ")
         try:
+            v2.handshake.parse_invite(invitation.strip())
             with identity_lock(args.state), Local(path) as local:
                 summary = v2.join(local, invitation.strip(), args.name, args.config,
                                   announce=lambda line: print(line, flush=True),
@@ -253,34 +256,51 @@ def main() -> None:
         except (v2.RelayError, wire.Rejected) as error:
             print(f"join failed: {error.code}", file=sys.stderr)
             raise SystemExit(1) from None
-        except (OSError, ValueError, sqlite3.Error):
-            print("join failed: keys_unavailable", file=sys.stderr)
+        except sqlite3.Error as error:
+            print(f"join failed: {v2.sqlite_status(error)}", file=sys.stderr)
+            raise SystemExit(1) from None
+        except (OSError, ValueError):
+            print("join failed: state_error", file=sys.stderr)
             raise SystemExit(1) from None
         except KeyboardInterrupt:
             raise SystemExit(130) from None
         print(json.dumps(summary, sort_keys=True))
         return
     if args.command == "status":
-        if path.exists() or path.is_symlink():
-            summary = v2.read_status(args.state)
-        else:
-            state = ProbeState(args.state)
-            try:
-                summary = dict(state.status(), protocol_version=None, device_id=None,
-                               roster_version=None, last_commit_at=None, state="not_configured")
-                if Path(args.config).exists():
-                    summary["protocol_version"] = 1
-                    try:
-                        summary["device_id"] = load_config(args.config).device_id
-                        load_identity(args.identity)
-                        summary["state"] = "current"
-                    except (OSError, ValueError, KeyError):
-                        summary["state"] = "keys_unavailable"
-            finally:
-                state.close()
+        summary = v2.read_status(args.state) if path.exists() or path.is_symlink() else None
+        if summary is None or summary["state"] == "not_configured":
+            summary = _legacy_status(args)
         print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
         return
     _run(args, path)
+
+
+def _legacy_status(args, *, include_outbox=True):
+    summary = {"protocol_version": None, "device_id": None, "roster_version": None,
+               "last_commit_at": None, "state": "not_configured"}
+    if include_outbox:
+        try:
+            state = ProbeState(args.state)
+            try:
+                summary.update(state.status())
+            finally:
+                state.close()
+        except sqlite3.Error as error:
+            summary["state"] = v2.sqlite_status(error)
+    if Path(args.config).exists():
+        summary["protocol_version"] = 1
+        try:
+            summary["device_id"] = load_config(args.config).device_id
+        except (OSError, ValueError, KeyError):
+            summary["state"] = "configuration_error"
+        else:
+            try:
+                load_identity(args.identity)
+                if summary["state"] == "not_configured":
+                    summary["state"] = "current"
+            except (OSError, ValueError, KeyError):
+                summary["state"] = "keys_unavailable"
+    return summary
 
 
 def _run(args, path):
@@ -300,34 +320,68 @@ def _run(args, path):
         summary = {"state": "not_configured", "protocol_version": None}
         try:
             with identity_lock(args.state):
-                allow_v1 = True
-                if path.exists() or path.is_symlink():
-                    with Local(path) as local:
-                        summary = v2.status(local)
-                        if local.get("joined"):
-                            summary = v2.run_cycle(local)
-                            identity = local.get("identity") or {}
-                            interval = identity.get("settings", {}).get("scan_interval_seconds", 60)
-                            allow_v1 = not local.get("last_commit") and not local.get("cutover_pending")
-                if allow_v1 and Path(args.config).exists():
+                def legacy_cycle(*, final=False):
+                    nonlocal interval, warned
                     if not warned:
-                        print("v1 已冻结，请用 join 迁移", file=sys.stderr)
+                        print("v1 is frozen. Use join to migrate.", file=sys.stderr)
                         warned = True
-                    config = load_config(args.config)
+                    try:
+                        config = load_config(args.config)
+                    except (OSError, ValueError, KeyError) as exc:
+                        raise wire.Rejected("configuration_error") from exc
+                    try:
+                        load_identity(args.identity)
+                    except (OSError, ValueError, KeyError) as exc:
+                        raise wire.Rejected("keys_unavailable") from exc
                     state = ProbeState(args.state)
                     try:
-                        _, legacy = _cycle(config, args.identity, state, follower)
+                        config, legacy = _cycle(config, args.identity, state, follower, prune=not final)
+                        if final:
+                            uploader = RelayClient(config)
+                            while state.ready_outbox() and uploader.upload_ready(state).delivered:
+                                pass
+                            pending = state.status()
+                            row = state.connection.execute(
+                                "SELECT last_error FROM outbox WHERE delivered_at IS NULL ORDER BY sequence LIMIT 1"
+                            ).fetchone()
+                            if row:
+                                pending["drain_error"] = row[0] or "outbox_pending"
+                            elif any(status in ("error", "locked") for status in legacy["sources"].values()):
+                                pending["drain_error"] = "source_scan_error"
+                            return pending
                     finally:
                         state.close()
-                    interval = min(interval, config.scan_interval_seconds) if path.exists() else config.scan_interval_seconds
-                    if summary["protocol_version"] == 2:
-                        summary["v1"] = legacy
-                    else:
-                        summary = dict(legacy, protocol_version=1)
+                    interval = config.scan_interval_seconds
+                    return dict(legacy, protocol_version=1)
+
+                using_v2 = False
+                if path.exists() or path.is_symlink():
+                    with Local(path) as local:
+                        if local.get("joined"):
+                            using_v2 = True
+                            identity = local.get("identity") or {}
+                            interval = identity.get("settings", {}).get("scan_interval_seconds", 60)
+                            summary = v2.status(local)
+                            summary = v2.run_cycle(local, drain=lambda: legacy_cycle(final=True))
+                        elif local.get("legacy_retired"):
+                            using_v2 = True
+                            summary = v2.status(local)
+                if not using_v2 and Path(args.config).exists():
+                    summary["protocol_version"] = 1
+                    summary = legacy_cycle()
         except wire.Rejected as error:
-            summary = dict(summary, state=error.code)
-        except (OSError, ValueError, KeyError, sqlite3.Error):
-            summary = dict(summary, state="keys_unavailable")
+            if error.code == "identity_in_use" and Path(args.config).exists():
+                pairing = v2.read_status(args.state) if path.exists() else None
+                if pairing is None or pairing["state"] == "not_configured":
+                    summary = dict(_legacy_status(args, include_outbox=False), pairing_lock=True)
+                else:
+                    summary = dict(pairing, state=error.code)
+            else:
+                summary = dict(summary, state=error.code)
+        except sqlite3.Error as error:
+            summary = dict(summary, state=v2.sqlite_status(error))
+        except (OSError, ValueError, KeyError):
+            summary = dict(summary, state="state_error")
         print(json.dumps(summary, separators=(",", ":"), sort_keys=True), flush=True)
         if args.command == "run-once":
             return

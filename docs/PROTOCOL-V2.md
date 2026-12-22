@@ -23,13 +23,13 @@ seals records to its latest collection public keys.
 ## Migrate an existing v1 probe
 
 Upgrade the binary and join using the same service profile and state path.
-The v2 device record announces the old v1 device ID and the UTC hour where
-the new writer takes over. The first accepted v2 commit carries this marker.
-If the first reply is lost, the probe pauses v1 uploads while it resolves
-the exact retry. After cutover, the probe retains the old v1 outbox and its
-sequence numbers. Keep the previous hours in the Mac's bridged history.
-After verifying the new writer and historical coverage in Vibe Bar, revoke
-the retired v1 credential in the control plane.
+The last v1 scan and outbox drain must succeed before the first v2
+commit. The new writer first publishes v2 usage, then announces the
+replacement marker with the first published UTC hour and the old v1 device
+ID. If the first reply is lost, the probe pauses v1 uploads while resolving
+the exact retry. It keeps the old v1 outbox and sequence numbers after
+cutover. After verifying the new writer and the earlier bridged hours in
+Vibe Bar, revoke the retired v1 credential in the control plane.
 
 ## State and retries
 
@@ -40,7 +40,7 @@ The existing systemd state-directory permissions cover the database and
 identity lock. The service continues to use `run`.
 
 `status` reports the protocol, device ID, roster version, last accepted
-commit time and local state. `not_configured` covers an unfinished join.
+commit time and local state. An unfinished join preserves the legacy status when a v1 enrollment exists.
 `keys_unavailable` indicates unreadable or unavailable local key state.
 `relay_unreachable` retries on a later cycle. `commit_deferred` covers a
 pending generation rebuild or Relay storage pressure. `revoked`,

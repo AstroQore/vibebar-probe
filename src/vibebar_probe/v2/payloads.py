@@ -32,7 +32,7 @@ def event(fact):
         "cw": fact.cache_creation_tokens,
         "cw1h": fact.cache_creation_1h_tokens,
         "tier": fact.service_tier or None,
-        "status": None,
+        "status": fact.request_status,
         "project": None,
     }
 

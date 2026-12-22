@@ -131,3 +131,13 @@ not enable unattended downloads until that signed manifest and pinned public
 key ship. Do not update source files in place, rebuild from an unpinned branch
 on the server, delete the previous release during rollout, or put
 provider/Relay credentials into an artifact.
+
+
+## Rollback after a v2 cutover
+
+Keep a v2-capable release after a profile has published its replacement
+marker. Version 0.2.x and earlier ignore v2 state and resume legacy uploads.
+Readers ignore that legacy producer from the replacement hour onward, so
+these uploads do not restore visible usage. The updater warns when
+installing or automatically restoring a legacy release. Treat manually
+switching the binary to a legacy version as the same downgrade.

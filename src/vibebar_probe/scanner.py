@@ -189,6 +189,7 @@ class UsageScanner:
 
     def scan(self, observed_at: datetime | None = None) -> ScanResult:
         observed = timestamp(observed_at)
+        self.skipped_events = 0
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
         statuses: dict[str, str] = {}
@@ -205,11 +206,29 @@ class UsageScanner:
                 statuses[tool] = status
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 statuses[tool] = "error"
-        return ScanResult(tuple(facts), tuple(sources), statuses)
+        return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events)
+
+    def _registered(self, tool, path):
+        source = _observation(tool, path, self.secret)
+        generation = self.generation(source)
+        return generation if self.v2 and isinstance(generation, tuple) else (source, generation)
+
+    def _valid_event_text(self, *values):
+        try:
+            for value in values:
+                if isinstance(value, str):
+                    value.encode("utf-8")
+        except UnicodeError:
+            self.skipped_events += 1
+            return False
+        return True
 
     def _session(self, tool: str, native: object, source: SourceObservation) -> str:
         if isinstance(native, str) and native:
-            return opaque_key(self.secret, "session", tool, native)
+            try:
+                return opaque_key(self.secret, "session", tool, native)
+            except UnicodeError:
+                pass
         return opaque_key(self.secret, "session-file", tool, source.file_identity)
 
     @staticmethod
@@ -224,20 +243,43 @@ class UsageScanner:
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
         for path in files:
-            source = _observation("codex", path, self.secret)
+            source, generation = self._registered("codex", path)
             sources.append(source)
-            generation = self.generation(source)
             model = "gpt-5"
             running = (0, 0, 0)
             previous: tuple[int, int, int] | None = None
             mtime = path.stat().st_mtime
             file_facts: list[UsageFact] = []
             responses: list[UsageFact] = []
-            session = self._session('codex', None, source)
+            session = self._session("codex", None, source)
+            saw_turn, inherited_cut, seen_responses = False, None, set()
+            inherited_snapshots, explicit_tiers, signatures = set(), {}, {}
+            previous_signature = None
+            current_tier = self.config.codex_service_tier
             try:
                 for offset, obj in _jsonl(path):
                     payload = obj.get("payload")
-                    if isinstance(payload, dict):
+                    kind = obj.get("type")
+                    is_count = kind == "event_msg" and isinstance(payload, dict) and payload.get("type") == "token_count"
+                    if self.v2:
+                        updates = (payload.get("model"),) if isinstance(payload, dict) and (
+                            kind in ("turn_context", "token_usage_record") or is_count) else ()
+                        info = payload.get("info") if is_count else None
+                        if isinstance(info, dict):
+                            updates += (info.get("model") or info.get("model_name"),)
+                        if kind == "token_usage_record":
+                            updates += (obj.get("model"),)
+                        model_valid = self._valid_event_text(*updates)
+                        if not model_valid:
+                            # Keep the last valid model for subsequent lines,
+                            # but still advance the token counter baseline.
+                            updates = ()
+                        for candidate in updates:
+                            if isinstance(candidate, str) and 0 < len(candidate) <= 128:
+                                model = candidate
+                    else:
+                        model_valid = True
+                    if not self.v2 and isinstance(payload, dict):
                         if isinstance(payload.get("model"), str):
                             model = payload["model"]
                         info_model = payload.get("info")
@@ -245,25 +287,52 @@ class UsageScanner:
                             candidate = info_model.get("model") or info_model.get("model_name")
                             if isinstance(candidate, str):
                                 model = candidate
-                    if isinstance(obj.get("model"), str):
+                    if not self.v2 and isinstance(obj.get("model"), str):
                         model = obj["model"]
                     if self.v2 and isinstance(payload, dict):
-                        if obj.get("type") == "session_meta":
+                        if kind == "session_meta":
                             session = self._session("codex", payload.get("id"), source)
+                            metadata = payload.get("source")
+                            subagent = metadata.get("subagent") if isinstance(metadata, dict) else None
+                            guardian = (isinstance(subagent, dict) and str(subagent.get("other", "")).lower() == "guardian"
+                                        or str(payload.get("thread_source", "")).lower() == "guardian_review")
+                            inherited_cut = self._ordinal(payload.get("subagent_history_start_ordinal")) if not guardian else None
+                        if kind == "event_msg" and payload.get("type") == "task_started":
+                            saw_turn = True
+                        if kind == "turn_context":
+                            current_tier = self._tier(payload.get("service_tier")) or current_tier
+                        if kind == "event_msg" and payload.get("type") == "thread_settings_applied":
+                            settings = payload.get("thread_settings")
+                            if isinstance(settings, dict):
+                                current_tier = self._tier(settings.get("service_tier")) or current_tier
                         if obj.get("type") == "token_usage_record" and isinstance(payload.get("usage"), dict):
+                            ordinal = self._ordinal(obj.get("ordinal"))
+                            if inherited_cut is not None and ordinal is not None and ordinal < inherited_cut:
+                                continue
+                            native = payload.get("response_id")
+                            native = native.strip() if isinstance(native, str) else None
+                            if not model_valid or not self._valid_event_text(native):
+                                continue
+                            portable = self._native_id("codex", response_id=native)
+                            if portable is not None and portable in seen_responses:
+                                continue
+                            if portable is not None:
+                                seen_responses.add(portable)
                             counts = payload["usage"]
+                            tier = self._tier(counts.get("service_tier"), payload.get("service_tier"), obj.get("service_tier"))
+                            event_key = opaque_key(self.secret, "event", source.source_key, generation, offset)
+                            explicit_tiers[event_key] = tier
                             prompt = _int(counts.get("input_tokens"))
                             cached = min(prompt, _int(counts.get("cached_input_tokens", counts.get("cache_read_input_tokens"))))
                             output = _int(counts.get("output_tokens"))
                             if prompt or output:
                                 responses.append(UsageFact(
                                     source.source_key, generation,
-                                    opaque_key(self.secret, "event", source.source_key, generation, offset),
+                                    event_key,
                                     "codex", _date(obj.get("timestamp"), mtime), observed, model,
                                     input_tokens=prompt - cached, output_tokens=output,
                                     cache_read_tokens=cached, session_pseudonym=session,
-                                    portable_id=self._native_id("codex", response_id=payload.get("response_id")),
-                                    service_tier=self.config.codex_service_tier,
+                                    portable_id=portable, service_tier=tier or current_tier,
                                 ))
                             continue
                     if obj.get("type") != "event_msg" or not isinstance(payload, dict):
@@ -272,31 +341,64 @@ class UsageScanner:
                         continue
                     info = payload["info"]
                     total = info.get("total_token_usage")
-                    if isinstance(total, dict):
-                        running = (
-                            _int(total.get("input_tokens")),
-                            _int(total.get("cached_input_tokens", total.get("cache_read_input_tokens"))),
-                            _int(total.get("output_tokens")),
-                        )
-                    else:
-                        last = info.get("last_token_usage")
-                        if not isinstance(last, dict):
+                    if self.v2:
+                        total = self._codex_tokens(total)
+                        last = self._codex_tokens(info.get("last_token_usage"))
+                        ordinal = self._ordinal(obj.get("ordinal"))
+                        inherited = inherited_cut is not None and ordinal is not None and ordinal < inherited_cut
+                        limit = payload.get("rate_limits")
+                        lane = limit.get("limit_id") if isinstance(limit, dict) else None
+                        lane = lane if isinstance(lane, str) and lane else None
+                        if total is not None:
+                            signature = (total, last)
+                            duplicate = total == previous or signature == previous_signature or (
+                                lane is not None and signatures.get(lane) == signature)
+                            baseline, previous, previous_signature = previous, total, signature
+                            if lane is not None:
+                                signatures[lane] = signature
+                            if inherited or duplicate:
+                                continue
+                            if last is not None and (any(last) or baseline is None):
+                                delta = last
+                            elif baseline is None or total[0] < baseline[0] or total[2] < baseline[2]:
+                                delta = total
+                            else:
+                                delta = tuple(max(0, x - y) for x, y in zip(total, baseline))
+                        elif last is not None and not inherited:
+                            delta = last
+                            previous = tuple(x + y for x, y in zip(previous or (0, 0, 0), last))
+                        else:
                             continue
-                        running = (
-                            running[0] + _int(last.get("input_tokens")),
-                            running[1] + _int(last.get("cached_input_tokens", last.get("cache_read_input_tokens"))),
-                            running[2] + _int(last.get("output_tokens")),
-                        )
-                    if previous is None:
-                        delta = running
-                    elif any(running[index] < previous[index] for index in range(3)):
-                        delta = running
                     else:
-                        delta = tuple(max(0, running[index] - previous[index]) for index in range(3))
-                    previous = running
-                    if not any(delta):
+                        if isinstance(total, dict):
+                            running = (
+                                _int(total.get("input_tokens")),
+                                _int(total.get("cached_input_tokens", total.get("cache_read_input_tokens"))),
+                                _int(total.get("output_tokens")),
+                            )
+                        else:
+                            last = info.get("last_token_usage")
+                            if not isinstance(last, dict):
+                                continue
+                            running = (
+                                running[0] + _int(last.get("input_tokens")),
+                                running[1] + _int(last.get("cached_input_tokens", last.get("cache_read_input_tokens"))),
+                                running[2] + _int(last.get("output_tokens")),
+                            )
+                        if previous is None:
+                            delta = running
+                        elif any(running[index] < previous[index] for index in range(3)):
+                            delta = running
+                        else:
+                            delta = tuple(max(0, running[index] - previous[index]) for index in range(3))
+                        previous = running
+                    if not model_valid or not any(delta):
                         continue
                     event_key = opaque_key(self.secret, "event", source.source_key, generation, offset)
+                    if self.v2 and not saw_turn:
+                        inherited_snapshots.add(event_key)
+                    tier = self._tier(info.get("service_tier"), payload.get("service_tier"), obj.get("service_tier")) if self.v2 else None
+                    explicit_tiers[event_key] = tier
                     file_facts.append(
                         UsageFact(
                             source.source_key,
@@ -309,7 +411,7 @@ class UsageScanner:
                             input_tokens=max(0, delta[0] - delta[1]),
                             output_tokens=delta[2],
                             cache_read_tokens=delta[1],
-                            service_tier=self.config.codex_service_tier,
+                            service_tier=tier or current_tier,
                             accounting="cumulative_delta",
                             session_pseudonym=session if self.v2 else None,
                         )
@@ -322,16 +424,35 @@ class UsageScanner:
                 for index, fact in enumerate(responses):
                     by_counts[self._codex_counts(fact)].append(index)
                 for fact in file_facts:
+                    if fact.event_key in inherited_snapshots:
+                        continue
                     matching = by_counts[self._codex_counts(fact)]
                     if matching:
                         index = matching.popleft()
-                        # Replace a legacy observation if the native record appeared later.
-                        responses[index] = replace(responses[index], event_key=fact.event_key)
+                        tier = explicit_tiers[fact.event_key]
+                        if tier and not explicit_tiers[responses[index].event_key]:
+                            responses[index] = replace(responses[index], service_tier=tier)
                     else:
                         responses.append(fact)
                 file_facts = responses
             facts.extend(file_facts)
         return facts, sources, "ok" if files else "absent"
+
+    @staticmethod
+    def _ordinal(value):
+        return int(value) if isinstance(value, int) or isinstance(value, str) and value.isdecimal() else None
+
+    @staticmethod
+    def _tier(*values):
+        return next((value for value in values if value in ("fast", "standard")), None)
+
+    @staticmethod
+    def _codex_tokens(counts):
+        if isinstance(counts, dict):
+            return (_int(counts.get("input_tokens")),
+                    _int(counts.get("cached_input_tokens", counts.get("cache_read_input_tokens"))),
+                    _int(counts.get("output_tokens")))
+        return None
 
     @staticmethod
     def _codex_counts(fact: UsageFact) -> tuple[int, int, int]:
@@ -343,9 +464,8 @@ class UsageScanner:
         sources: list[SourceObservation] = []
         winners: dict[str, _ClaudeCandidate] = {}
         for path in files:
-            source = _observation("claude", path, self.secret)
+            source, generation = self._registered("claude", path)
             sources.append(source)
-            generation = self.generation(source)
             mtime = path.stat().st_mtime
             file_candidates: list[tuple[str, _ClaudeCandidate]] = []
             try:
@@ -370,6 +490,8 @@ class UsageScanner:
                         or (obj.get("metadata") or {}).get("sessionId")
                         or (message.get("metadata") or {}).get("sessionId")
                     )
+                    if self.v2 and not self._valid_event_text(session_id, message_id, request_id, message.get("model")):
+                        continue
                     if all(isinstance(value, str) and value for value in (session_id, message_id, request_id)):
                         event_key = opaque_key(
                             self.secret, "claude-event", session_id, message_id, request_id
@@ -436,9 +558,8 @@ class UsageScanner:
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
         for path in files:
-            source = _observation("grok", path, self.secret)
+            source, generation = self._registered("grok", path)
             sources.append(source)
-            generation = self.generation(source)
             snapshots: list[tuple[float, int, int, str]] = []
             mtime = path.stat().st_mtime
             try:
@@ -448,7 +569,7 @@ class UsageScanner:
                 for offset, obj in _jsonl(path):
                     params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
                     if self.v2:
-                        native_facts.extend(self._grok_native(obj, params, source, generation, offset, observed, mtime))
+                        native_facts.extend(self._grok_native(obj, params, source, generation, offset, observed, mtime, timeline, fallback_model))
                     meta = obj.get("_meta") if isinstance(obj.get("_meta"), dict) else params.get("_meta")
                     if not isinstance(meta, dict) or "totalTokens" not in meta:
                         continue
@@ -489,34 +610,40 @@ class UsageScanner:
                 )
         return facts, sources, "ok" if files else "absent"
 
-    def _grok_native(self, obj, params, source, generation, offset, observed, mtime):
+    def _grok_native(self, obj, params, source, generation, offset, observed, mtime, timeline, fallback):
         update = params.get("update")
         if not isinstance(update, dict) or update.get("sessionUpdate") != "turn_completed":
             return
         counts = update.get("usage")
         rows = counts.get("modelUsage") if isinstance(counts, dict) else None
-        if not isinstance(rows, dict):
+        failed = not isinstance(counts, dict) and update.get("stop_reason") == "error"
+        if not isinstance(counts, dict) and not failed:
             return
+        native_models = isinstance(rows, dict) and bool(rows)
         meta = params.get("_meta")
         meta = meta if isinstance(meta, dict) else {}
         raw_ms = meta.get("agentTimestampMs")
         occurred = timestamp(_int(raw_ms) / 1000) if _int(raw_ms) else _date(obj.get("timestamp"), mtime)
+        if not native_models:
+            epoch = datetime.fromisoformat(occurred.replace("Z", "+00:00")).timestamp()
+            rows = {self._grok_model_at(epoch, timeline, fallback): counts or {}}
         for model, row in rows.items():
-            if not model or not isinstance(row, dict):
+            if not model or not isinstance(row, dict) or not self._valid_event_text(model, meta.get("eventId")):
                 continue
             prompt = _int(row.get("inputTokens"))
             read = min(prompt, _int(row.get("cachedReadTokens")))
             write = min(prompt - read, _int(row.get("cacheCreationTokens")))
             output = _int(row.get("outputTokens"))
-            if prompt or output:
+            if prompt or output or failed:
                 yield UsageFact(
                     source.source_key, generation,
                     opaque_key(self.secret, "event", source.source_key, generation, offset, model),
                     "grok", occurred, observed, model,
                     input_tokens=prompt - read - write, output_tokens=output,
                     cache_read_tokens=read, cache_creation_tokens=write,
-                    portable_id=self._native_id("grokBuild", event_id=meta.get("eventId"), model=model),
+                    portable_id=self._native_id("grokBuild", event_id=meta.get("eventId"), model=model) if native_models else None,
                     session_pseudonym=self._session("grok", params.get("sessionId"), source),
+                    request_status="failed" if failed else "succeeded",
                 )
 
     def _grok_timeline(self, directory: Path) -> list[tuple[float, str]]:
@@ -587,9 +714,8 @@ class UsageScanner:
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
         for path in files:
-            source = _observation("antigravity", path, self.secret)
+            source, generation = self._registered("antigravity", path)
             sources.append(source)
-            generation = self.generation(source)
             previous_cache = 0
             uri = f"file:{quote(str(path.resolve()), safe='/')}?mode=ro"
             connection = sqlite3.connect(uri, uri=True)
