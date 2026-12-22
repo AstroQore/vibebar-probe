@@ -96,10 +96,12 @@ def _open_regular(path: Path) -> int | None:
     return descriptor
 
 
-def _jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
+def _jsonl(path: Path, *, strict: bool = False) -> Iterable[tuple[int, dict[str, Any]]]:
     """Yield only newline-terminated JSON objects with their byte offsets."""
     descriptor = _open_regular(path)
     if descriptor is None:
+        if strict:
+            raise ParserError("source unreadable")
         return
     try:
         with os.fdopen(descriptor, "rb") as handle:
@@ -115,6 +117,8 @@ def _jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
                         next_offset += len(line)
                     raise ParserError("oversized JSONL record")
                 if not line.endswith(b"\n"):
+                    if strict:
+                        raise ParserError("incomplete JSONL record")
                     break
                 try:
                     value = json.loads(line)
@@ -122,8 +126,12 @@ def _jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
                     raise ParserError("malformed JSONL record") from error
                 if isinstance(value, dict):
                     yield offset, value
+                elif strict:
+                    raise ParserError("invalid JSONL object")
                 offset = next_offset
-    except OSError:
+    except OSError as error:
+        if strict:
+            raise ParserError("source unreadable") from error
         return
 
 
@@ -204,6 +212,11 @@ class UsageScanner:
                 facts.extend(tool_facts)
                 sources.extend(tool_sources)
                 statuses[tool] = status
+            except sqlite3.OperationalError as error:
+                code = getattr(error, "sqlite_errorcode", 0) or 0
+                busy = (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(error) in (
+                    "database is locked", "database table is locked")
+                statuses[tool] = "locked" if self.v2 and busy else "error"
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 statuses[tool] = "error"
         return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events)
@@ -244,7 +257,8 @@ class UsageScanner:
         sources: list[SourceObservation] = []
         for path in files:
             source, generation = self._registered("codex", path)
-            sources.append(source)
+            if not self.v2:
+                sources.append(source)
             model = "gpt-5"
             running = (0, 0, 0)
             previous: tuple[int, int, int] | None = None
@@ -255,9 +269,10 @@ class UsageScanner:
             saw_turn, inherited_cut, seen_responses = False, None, set()
             inherited_snapshots, explicit_tiers, signatures = set(), {}, {}
             previous_signature = None
+            raw_counts = {}
             current_tier = self.config.codex_service_tier
             try:
-                for offset, obj in _jsonl(path):
+                for offset, obj in _jsonl(path, strict=self.v2):
                     payload = obj.get("payload")
                     kind = obj.get("type")
                     is_count = kind == "event_msg" and isinstance(payload, dict) and payload.get("type") == "token_count"
@@ -323,14 +338,15 @@ class UsageScanner:
                             event_key = opaque_key(self.secret, "event", source.source_key, generation, offset)
                             explicit_tiers[event_key] = tier
                             prompt = _int(counts.get("input_tokens"))
-                            cached = min(prompt, _int(counts.get("cached_input_tokens", counts.get("cache_read_input_tokens"))))
+                            cached = _int(counts.get("cached_input_tokens", counts.get("cache_read_input_tokens")))
                             output = _int(counts.get("output_tokens"))
-                            if prompt or output:
+                            raw_counts[event_key] = (prompt, cached, output)
+                            if prompt or cached or output:
                                 responses.append(UsageFact(
                                     source.source_key, generation,
                                     event_key,
                                     "codex", _date(obj.get("timestamp"), mtime), observed, model,
-                                    input_tokens=prompt - cached, output_tokens=output,
+                                    input_tokens=max(0, prompt - cached), output_tokens=output,
                                     cache_read_tokens=cached, session_pseudonym=session,
                                     portable_id=portable, service_tier=tier or current_tier,
                                 ))
@@ -395,6 +411,7 @@ class UsageScanner:
                     if not model_valid or not any(delta):
                         continue
                     event_key = opaque_key(self.secret, "event", source.source_key, generation, offset)
+                    raw_counts[event_key] = delta
                     if self.v2 and not saw_turn:
                         inherited_snapshots.add(event_key)
                     tier = self._tier(info.get("service_tier"), payload.get("service_tier"), obj.get("service_tier")) if self.v2 else None
@@ -419,14 +436,16 @@ class UsageScanner:
             except ParserError as error:
                 _skip_source("codex", source, error)
                 continue
+            if self.v2:
+                sources.append(source)
             if responses:
                 by_counts = defaultdict(deque)
                 for index, fact in enumerate(responses):
-                    by_counts[self._codex_counts(fact)].append(index)
+                    by_counts[raw_counts[fact.event_key]].append(index)
                 for fact in file_facts:
                     if fact.event_key in inherited_snapshots:
                         continue
-                    matching = by_counts[self._codex_counts(fact)]
+                    matching = by_counts[raw_counts[fact.event_key]]
                     if matching:
                         index = matching.popleft()
                         tier = explicit_tiers[fact.event_key]
@@ -436,7 +455,7 @@ class UsageScanner:
                         responses.append(fact)
                 file_facts = responses
             facts.extend(file_facts)
-        return facts, sources, "ok" if files else "absent"
+        return facts, sources, "error" if self.v2 and len(sources) != len(files) else "ok" if files else "absent"
 
     @staticmethod
     def _ordinal(value):
@@ -454,10 +473,6 @@ class UsageScanner:
                     _int(counts.get("output_tokens")))
         return None
 
-    @staticmethod
-    def _codex_counts(fact: UsageFact) -> tuple[int, int, int]:
-        return fact.input_tokens, fact.cache_read_tokens, fact.output_tokens
-
     def _scan_claude(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
         roots = [self.home / ".claude/projects", self.home / ".config/claude/projects"]
         files = sorted({path for root in roots for path in _regular_files(root, suffix=".jsonl")})
@@ -465,11 +480,12 @@ class UsageScanner:
         winners: dict[str, _ClaudeCandidate] = {}
         for path in files:
             source, generation = self._registered("claude", path)
-            sources.append(source)
+            if not self.v2:
+                sources.append(source)
             mtime = path.stat().st_mtime
             file_candidates: list[tuple[str, _ClaudeCandidate]] = []
             try:
-                for offset, obj in _jsonl(path):
+                for offset, obj in _jsonl(path, strict=self.v2):
                     message = obj.get("message")
                     if obj.get("type") != "assistant" or not isinstance(message, dict):
                         continue
@@ -531,11 +547,13 @@ class UsageScanner:
             except ParserError as error:
                 _skip_source("claude", source, error)
                 continue
+            if self.v2:
+                sources.append(source)
             for event_key, candidate in file_candidates:
                 existing = winners.get(event_key)
                 if existing is None or self._claude_wins(candidate, existing):
                     winners[event_key] = candidate
-        return [winners[key].fact for key in sorted(winners)], sources, "ok" if files else "absent"
+        return [winners[key].fact for key in sorted(winners)], sources, "error" if self.v2 and len(sources) != len(files) else "ok" if files else "absent"
 
     @staticmethod
     def _claude_wins(candidate: _ClaudeCandidate, existing: _ClaudeCandidate) -> bool:
@@ -559,14 +577,15 @@ class UsageScanner:
         sources: list[SourceObservation] = []
         for path in files:
             source, generation = self._registered("grok", path)
-            sources.append(source)
+            if not self.v2:
+                sources.append(source)
             snapshots: list[tuple[float, int, int, str]] = []
             mtime = path.stat().st_mtime
             try:
                 fallback_model = self._grok_session_model(path.parent) or "grok-build"
                 timeline = self._grok_timeline(path.parent)
                 native_facts = []
-                for offset, obj in _jsonl(path):
+                for offset, obj in _jsonl(path, strict=self.v2):
                     params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
                     if self.v2:
                         native_facts.extend(self._grok_native(obj, params, source, generation, offset, observed, mtime, timeline, fallback_model))
@@ -585,6 +604,8 @@ class UsageScanner:
             except ParserError as error:
                 _skip_source("grok", source, error)
                 continue
+            if self.v2:
+                sources.append(source)
             if native_facts:
                 facts.extend(native_facts)
                 continue
@@ -608,7 +629,7 @@ class UsageScanner:
                         session_pseudonym=self._session("grok", None, source) if self.v2 else None,
                     )
                 )
-        return facts, sources, "ok" if files else "absent"
+        return facts, sources, "error" if self.v2 and len(sources) != len(files) else "ok" if files else "absent"
 
     def _grok_native(self, obj, params, source, generation, offset, observed, mtime, timeline, fallback):
         update = params.get("update")
@@ -727,6 +748,8 @@ class UsageScanner:
             for row_index, blob in rows:
                 decoded = _decode_antigravity_turn(bytes(blob))
                 if decoded is None:
+                    if self.v2:
+                        raise ValueError("invalid AntiGravity turn")
                     continue
                 cache_read = (
                     decoded["cache"]

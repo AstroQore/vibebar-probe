@@ -33,13 +33,13 @@ class RelayClient:
             _NoRedirect(),
         )
 
-    def upload_ready(self, state: ProbeState) -> UploadResult:
+    def upload_ready(self, state: ProbeState, *, limit: int = 25) -> UploadResult:
         delivered = deferred = permanent = 0
         endpoint = (
             f"{self.config.relay_url}/v1/workspaces/"
             f"{self.config.workspace_id}/streams/ingest/batches"
         )
-        for batch in state.ready_outbox():
+        for batch in state.ready_outbox(limit=limit):
             request = urllib.request.Request(
                 endpoint,
                 data=canonical_json(batch.envelope),
@@ -59,7 +59,8 @@ class RelayClient:
                 state.mark_delivered(batch.sequence)
                 delivered += 1
             except urllib.error.HTTPError as error:
-                if error.code in (401, 403, 409):
+                error.close()
+                if error.code in (401, 403, 409, 410):
                     state.mark_retry(batch.sequence, f"http_{error.code}")
                     permanent += 1
                 else:

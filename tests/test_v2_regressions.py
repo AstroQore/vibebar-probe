@@ -85,9 +85,13 @@ class Regressions(unittest.TestCase):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
         return path
 
-    def scan(self, local):
-        return UsageScanner(SimpleNamespace(home_directory=str(self.root), codex_service_tier=None),
-                            bytes(32), local.register_source, v2=True).scan()
+    def scan(self, local, *, ingest=False):
+        plan = local.source_plan()
+        result = UsageScanner(SimpleNamespace(home_directory=str(self.root), codex_service_tier=None),
+                              bytes(32), plan.register, v2=True).scan()
+        if ingest:
+            local.ingest(result.facts, "", plan=plan, sources=result.sources)
+        return result
 
     def snapshot(self, count):
         return {"type": "event_msg", "payload": {"type": "token_count",
@@ -115,8 +119,7 @@ class Regressions(unittest.TestCase):
         path = self.codex([self.snapshot(10), self.snapshot(30)])
         with Local(database_path(self.state)) as local:
             def count():
-                result = self.scan(local)
-                local.ingest(result.facts, "")
+                self.scan(local, ingest=True)
                 return local.db.execute("SELECT count(*) FROM events").fetchone()[0]
             self.assertEqual(count(), 2)
             archive = path.parent.parent / "archived_sessions"
@@ -149,17 +152,6 @@ class Regressions(unittest.TestCase):
         with Local(database_path(self.state)) as local:
             self.assertEqual(local.ingest(facts, ""), 1)
             self.assertEqual(local.db.execute("SELECT count(*) FROM events").fetchone()[0], 1)
-
-    def test_migration_drain_blocks_v2_and_reports_backlog(self):
-        with Local(database_path(self.state)) as local:
-            local.set("identity", {"settings": {"prior": "synthetic"}})
-            local.set("joined", "synthetic")
-            local.db.commit()
-            with patch.object(client.Writer, "cycle") as cycle:
-                status = client.run_cycle(local, drain=lambda: {"outbox_pending": 1, "unbatched_operations": 0})
-            cycle.assert_not_called()
-            self.assertEqual(status["state"], "migration_waiting_for_v1")
-            self.assertEqual(status["v1_outbox_pending"], 1)
 
     def test_incomplete_head_for_hour_spanning_commits(self):
         hour = "2030-01-01T00:00:00Z"
@@ -206,6 +198,7 @@ class Regressions(unittest.TestCase):
         with Local(database_path(self.state)) as local:
             writer.local = local
             writer.secret = bytes(32)
+            writer.stopping = lambda: False
             with local.db:
                 local.set("heartbeat", 1000)
             now = 1000
@@ -217,7 +210,7 @@ class Regressions(unittest.TestCase):
                 now += timeout
                 if now < 2110:
                     raise TimeoutError()
-                return result
+                return result, None
 
             def heartbeat(_sources, when):
                 with local.db:
@@ -225,13 +218,13 @@ class Regressions(unittest.TestCase):
                 accepted.append(when)
                 return True
 
-            with patch("vibebar_probe.v2.client.ThreadPoolExecutor") as pool, \
+            with patch.object(client, "Future") as future, patch.object(client, "Thread"), \
                  patch.object(client.time, "time", side_effect=lambda: now), \
                  patch.object(writer, "heartbeat", side_effect=heartbeat):
-                task = pool.return_value.__enter__.return_value.submit.return_value
+                task = future.return_value
                 task.result.side_effect = poll
                 task.done.return_value = False
-                self.assertIs(writer.scan(SimpleNamespace(prior=None)), result)
+                self.assertIs(writer.scan(SimpleNamespace(prior=None))[0], result)
             self.assertEqual(len(accepted), 3)
             self.assertTrue(all(right - left <= 600 for left, right in zip(accepted, accepted[1:])))
 

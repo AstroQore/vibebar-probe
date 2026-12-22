@@ -10,7 +10,10 @@
    observed home and `--profile NAME` to target a named service.
 3. Compare the six digits shown on both devices. Approve the device as a writer
    on the full device. Before approval, repeat `join` with the same code to
-   resume an interrupted pairing. An expired code requires a new invitation.
+   resume an interrupted pairing. An expired, unapproved code requires a new
+   invitation. If approval was already saved, resume it with the original code.
+   To abandon it, revoke that unused device on the Mac and pass
+   `--discard-revoked-approval` with the new code.
 4. Start the matching systemd unit and run `vibebar-probe status`. For a
    one-shot scan and upload, use `vibebar-probe run-once`.
 
@@ -23,13 +26,46 @@ seals records to its latest collection public keys.
 ## Migrate an existing v1 probe
 
 Upgrade the binary and join using the same service profile and state path.
-The last v1 scan and outbox drain must succeed before the first v2
-commit. The new writer first publishes v2 usage, then announces the
-replacement marker with the first published UTC hour and the old v1 device
-ID. If the first reply is lost, the probe pauses v1 uploads while resolving
-the exact retry. It keeps the old v1 outbox and sequence numbers after
-cutover. After verifying the new writer and the earlier bridged hours in
-Vibe Bar, revoke the retired v1 credential in the control plane.
+The probe reads delivery progress from the local v1 database. It fixes a UTC
+handoff hour before scanning v2 usage. The earliest event without a v1
+delivery receipt determines the hour. When every event has a receipt, the last
+completed v1 scan determines it. Older builds recorded a batch timestamp in
+place of a scan checkpoint; the probe uses that checkpoint when available.
+
+The probe rescans the observed logs from the handoff hour. Keep those logs
+available until the migration finishes. It first publishes the hours already
+bridged in v1, then announces `replaces` with the fixed hour, then publishes
+the remaining backlog. The v1 Relay may be disabled throughout. The handoff reads the local delivery
+ledger. While first v2 usage is pending, the service can retry one existing
+v1 batch on a waiting cycle. It stops legacy uploads after v2 usage is
+accepted and suspends them while that first receipt is ambiguous. Existing v1
+sequence numbers and encrypted contents are preserved.
+After verifying the writer and earlier bridged hours in Vibe Bar, retire the
+legacy credential.
+
+If the delivery history is unreadable, choose a UTC hour explicitly with
+`sudo vibebar-probe migrate --from-hour 2030-01-01T12:00:00Z` on the same
+profile. The chosen hour controls which older legacy totals readers retain.
+Choosing the current hour leaves earlier unavailable events unrecovered.
+
+| Migration state | Meaning and action |
+| --- | --- |
+| `migration_pending` | An explicit handoff hour has been saved. Run the service or use `run-once`. |
+| `migration_needs_hour` | Delivery history is missing or unreadable. Restore the v1 state or choose an explicit hour with `migrate --from-hour`. |
+| `migration_waiting_for_logs` | Logs for previously delivered usage are missing or unreadable. Restore the relevant source logs and check `sources`. |
+| `migration_waiting_for_usage` | The probe has scanned the eligible window and awaits publishable usage. Check the observed home and source statuses. |
+| `migration_heartbeat_storage_pressure` | The Relay refused space for the initial unmarked device record. Free workspace or source capacity, or increase its limit. |
+| `migration_marker_storage_pressure` | The Relay rejected the marker. The probe withdraws overlapping provisional usage, retains its local facts and retries the handoff. Free storage or increase the applicable Relay limit. |
+| `commit_deferred` | A commit needs retry or more handoff batches remain. Keep the service running. |
+| `state_busy` | The local SQLite database is temporarily locked. The next cycle retries. |
+
+Device heartbeats continue during migration waits when the device can reach the
+Relay and the Relay can accept them. The first device record reserves space
+for the smaller replacement marker. Usage and the replacement marker occupy
+separate collections, so a connected reader can briefly observe both the new
+usage and the old bridge before the marker is accepted. If the Relay explicitly
+rejects the marker with 507, the probe publishes deletions for the overlapping
+usage to restore the bridge-only view before trying the handoff again.
 
 ## State and retries
 

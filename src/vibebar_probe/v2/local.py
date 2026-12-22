@@ -91,32 +91,23 @@ class Local:
     def set(self, key, value):
         self.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, wire.canonical(value)))
 
-    def register_source(self, source):
-        path_key = source.source_key
-        located = self.db.execute("SELECT source FROM locations WHERE path_key = ?", (path_key,)).fetchone()
-        existing = self.db.execute(
-            "SELECT key FROM sources WHERE identity = ? ORDER BY key LIMIT 1", (source.file_identity,)
-        ).fetchone()
-        key = existing[0] if existing else located[0] if located else path_key
-        if not existing and not located and self.db.execute("SELECT 1 FROM sources WHERE key = ?", (key,)).fetchone():
-            key = wire.b64(wire.sha(wire.fields(path_key, source.file_identity)))
-        row = self.db.execute(
-            "SELECT identity, size, generation FROM sources WHERE key = ?", (key,)
-        ).fetchone()
-        generation = 1
-        with self.db:
-            if row:
-                identity, size, previous = row
-                generation = previous + (identity != source.file_identity or source.size < size)
-            if located and located[0] != key:
-                self.drop_source(located[0], None)
-            if row and generation != row[2]:
-                self.drop_source(key, None)
+    def source_plan(self):
+        return SourcePlan(
+            {key: (identity, size, generation) for key, identity, size, generation
+             in self.db.execute("SELECT key, identity, size, generation FROM sources")},
+            dict(self.db.execute("SELECT path_key, source FROM locations")),
+        )
+
+    def apply_sources(self, plan, sources):
+        for source in sources:
+            key = source.source_key
+            path_key, generation, retired = plan.changes[(key, source.path)]
+            for old in retired:
+                self.drop_source(old, None)
             self.db.execute("INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?)",
                             (key, source.file_identity, source.size, generation))
             self.db.execute("DELETE FROM locations WHERE source = ? AND path_key != ?", (key, path_key))
             self.db.execute("INSERT OR REPLACE INTO locations VALUES (?, ?)", (path_key, key))
-        return replace(source, source_key=key), generation
 
     def drop_source(self, source, keep):
         for event_key, harness, hour in self.db.execute(
@@ -129,9 +120,11 @@ class Local:
             self.db.execute("DELETE FROM events WHERE key = ?", (event_key,))
             self.db.execute("DELETE FROM event_sources WHERE event_key = ?", (event_key,))
 
-    def ingest(self, facts, cutoff):
+    def ingest(self, facts, cutoff, *, plan=None, sources=()):
         skipped, codex_keys = 0, {}
         with self.db:
+            if plan is not None:
+                self.apply_sources(plan, sources)
             self.db.execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT harness, hour FROM events WHERE hour < ?",
                             (cutoff,))
             self.db.execute("DELETE FROM events WHERE hour < ?", (cutoff,))
@@ -185,13 +178,55 @@ class Local:
 
         return skipped
 
-    def changed_usage(self, *, deletions_only=False):
+    def changed_usage(self, *, deletions_only=False, through=None):
         rows = self.db.execute("""
             SELECT desired.id, desired.body FROM desired
             LEFT JOIN published ON published.collection = 'usage' AND desired.id = published.id
             WHERE desired.payload_hash IS NOT published.payload_hash
               AND (NOT ? OR desired.body IS NULL)
+              AND (? IS NULL OR desired.hour <= ?)
             ORDER BY desired.hour, desired.harness, desired.id
-        """, (deletions_only,))
+        """, (deletions_only, through, through))
         for identifier, body in rows:
             yield identifier, wire.parse(body) if body is not None else None, len(body or b"")
+
+
+class SourcePlan:
+    """Resolve file identity from a snapshot. Only successful parses are applied."""
+
+    def __init__(self, sources, locations):
+        self.sources = sources
+        self.locations = locations
+        self.path_by_source = {key: path for path, key in locations.items()}
+        self.by_identity = {data[0]: key for key, data in sorted(sources.items(), reverse=True)}
+        self.changes = {}
+
+    def register(self, source):
+        path_key = source.source_key
+        located = self.locations.get(path_key)
+        existing = self.by_identity.get(source.file_identity)
+        key = existing or located or path_key
+        if not existing and not located and key in self.sources:
+            key = wire.b64(wire.sha(wire.fields(path_key, source.file_identity)))
+        generation = 1
+        retired = set()
+        if located and located != key:
+            retired.add(located)
+        if key in self.sources:
+            identity, size, previous = self.sources[key]
+            changed = identity != source.file_identity or source.size < size
+            generation = previous + changed
+            if changed:
+                retired.add(key)
+        previous_identity = self.sources.get(key, (None,))[0]
+        if previous_identity != source.file_identity:
+            self.by_identity.pop(previous_identity, None)
+        self.by_identity[source.file_identity] = key
+        self.sources[key] = source.file_identity, source.size, generation
+        old_path = self.path_by_source.get(key)
+        if old_path is not None and self.locations.get(old_path) == key:
+            del self.locations[old_path]
+        self.locations[path_key] = key
+        self.path_by_source[key] = path_key
+        self.changes[key, source.path] = path_key, generation, retired
+        return replace(source, source_key=key), generation

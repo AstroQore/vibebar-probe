@@ -77,7 +77,7 @@ def parser() -> argparse.ArgumentParser:
     shared = _shared_options()
     result = argparse.ArgumentParser(description="Run the VibeBar usage probe", parents=[shared])
     commands = result.add_subparsers(
-        dest="command", required=True, metavar="{join,run,run-once,status,self-test,version}"
+        dest="command", required=True, metavar="{join,migrate,run,run-once,status,self-test,version}"
     )
     commands.add_parser("init-identity", parents=[shared])
     enroll = commands.add_parser("enroll", parents=[shared])
@@ -97,6 +97,10 @@ def parser() -> argparse.ArgumentParser:
     join.add_argument("code", nargs="?", help="VB2 pairing code (omit for a private prompt)")
     join.add_argument("--name", help="Device name to show on the approving device")
     join.add_argument("--home-directory", help="Local home to scan")
+    join.add_argument("--discard-revoked-approval", action="store_true",
+                      help="Replace an unused approval after revoking it on the Mac")
+    migrate = commands.add_parser("migrate", parents=[shared], help="Choose an explicit UTC handoff hour")
+    migrate.add_argument("--from-hour", required=True, metavar="YYYY-MM-DDTHH:00:00Z")
     commands.add_parser("run-once", parents=[shared])
     commands.add_parser("run", parents=[shared])
     commands.add_parser("status", parents=[shared])
@@ -143,8 +147,6 @@ def _cycle(
     identity_path: str,
     state: ProbeState,
     follower: CoreKeyFollower | None = None,
-    *,
-    prune: bool = True,
 ) -> tuple[ProbeConfig, dict[str, object]]:
     """Run one scan/enqueue/upload cycle; return the configuration to reuse.
 
@@ -159,6 +161,9 @@ def _cycle(
     scanned_at = timestamp()
     result = scanner.scan()
     changed = state.record_facts(result.facts)
+    if not any(status in ("error", "locked") for status in result.statuses.values()):
+        with state.connection:
+            state._set_metadata("last_scan_at", timestamp())
     sequence = state.enqueue(
         config=config,
         identity=identity,
@@ -166,7 +171,7 @@ def _cycle(
         last_scan_at=scanned_at,
     )
     upload = RelayClient(config).upload_ready(state)
-    pruned = state.prune(config.replay_days) if prune else {"outbox": 0, "operations": 0}
+    pruned = state.prune(config.replay_days)
     return config, {
         "sources": result.statuses,
         "facts_observed": len(result.facts),
@@ -252,9 +257,12 @@ def main() -> None:
             with identity_lock(args.state), Local(path) as local:
                 summary = v2.join(local, invitation.strip(), args.name, args.config,
                                   announce=lambda line: print(line, flush=True),
-                                  home_directory=args.home_directory)
+                                  home_directory=args.home_directory,
+                                  discard_revoked=args.discard_revoked_approval)
         except (v2.RelayError, wire.Rejected) as error:
             print(f"join failed: {error.code}", file=sys.stderr)
+            if error.code == "approved_pairing_pending":
+                print("Resume with the original pairing code, or revoke the unused approval on your Mac and retry with --discard-revoked-approval.", file=sys.stderr)
             raise SystemExit(1) from None
         except sqlite3.Error as error:
             print(f"join failed: {v2.sqlite_status(error)}", file=sys.stderr)
@@ -265,6 +273,21 @@ def main() -> None:
         except KeyboardInterrupt:
             raise SystemExit(130) from None
         print(json.dumps(summary, sort_keys=True))
+        return
+    if args.command == "migrate":
+        try:
+            v2.hour_start(args.from_hour)
+            wire.require(path.is_file(), "not_configured")
+            with identity_lock(args.state), Local(path) as local:
+                wire.require(local.get("joined") and local.get("status") == "migration_needs_hour"
+                             and not local.get("migration_plan"), "migration_override_unavailable")
+                with local.db:
+                    local.set("migration_override", args.from_hour)
+                    local.set("status", "migration_pending")
+                print(json.dumps(v2.status(local), sort_keys=True))
+        except wire.Rejected as error:
+            print(f"migrate failed: {error.code}", file=sys.stderr)
+            raise SystemExit(1) from None
         return
     if args.command == "status":
         summary = v2.read_status(args.state) if path.exists() or path.is_symlink() else None
@@ -303,6 +326,33 @@ def _legacy_status(args, *, include_outbox=True):
     return summary
 
 
+def _retry_legacy_handoff(args, local):
+    plan = local.get("migration_plan")
+    if not plan or local.get("head:usage") or local.get("cutover_pending"):
+        return
+    try:
+        config = load_config(args.config)
+        state = ProbeState(args.state)
+        try:
+            row = state.connection.execute(
+                """SELECT sequence, last_error FROM outbox WHERE delivered_at IS NULL
+                   AND next_attempt_at <= ? ORDER BY sequence LIMIT 1""", (int(time.time()),)
+            ).fetchone()
+            if row is None or row["last_error"] in ("http_401", "http_403", "http_404", "http_410"):
+                return
+            delivered = RelayClient(config, timeout_seconds=5).upload_ready(state, limit=1)
+        finally:
+            state.close()
+        if delivered.delivered:
+            latest = v2.legacy_handoff(args.state, override=plan["hour"])
+            with local.db:
+                local.set("migration_plan", plan | {"covered": sorted(set(plan["covered"]) | set(latest["covered"]))})
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        # The local v2 plan remains valid even when the legacy transport,
+        # credential, or database is no longer accessible.
+        return
+
+
 def _run(args, path):
     running, warned = True, False
     follower = CoreKeyFollower(args.config)
@@ -320,7 +370,7 @@ def _run(args, path):
         summary = {"state": "not_configured", "protocol_version": None}
         try:
             with identity_lock(args.state):
-                def legacy_cycle(*, final=False):
+                def legacy_cycle():
                     nonlocal interval, warned
                     if not warned:
                         print("v1 is frozen. Use join to migrate.", file=sys.stderr)
@@ -335,20 +385,7 @@ def _run(args, path):
                         raise wire.Rejected("keys_unavailable") from exc
                     state = ProbeState(args.state)
                     try:
-                        config, legacy = _cycle(config, args.identity, state, follower, prune=not final)
-                        if final:
-                            uploader = RelayClient(config)
-                            while state.ready_outbox() and uploader.upload_ready(state).delivered:
-                                pass
-                            pending = state.status()
-                            row = state.connection.execute(
-                                "SELECT last_error FROM outbox WHERE delivered_at IS NULL ORDER BY sequence LIMIT 1"
-                            ).fetchone()
-                            if row:
-                                pending["drain_error"] = row[0] or "outbox_pending"
-                            elif any(status in ("error", "locked") for status in legacy["sources"].values()):
-                                pending["drain_error"] = "source_scan_error"
-                            return pending
+                        _, legacy = _cycle(config, args.identity, state, follower)
                     finally:
                         state.close()
                     interval = config.scan_interval_seconds
@@ -362,7 +399,10 @@ def _run(args, path):
                             identity = local.get("identity") or {}
                             interval = identity.get("settings", {}).get("scan_interval_seconds", 60)
                             summary = v2.status(local)
-                            summary = v2.run_cycle(local, drain=lambda: legacy_cycle(final=True))
+                            summary = v2.run_cycle(local, legacy_state=args.state, stopping=lambda: not running)
+                            if running and summary["state"] in ("migration_waiting_for_usage",
+                                                               "migration_waiting_for_logs", "commit_deferred"):
+                                _retry_legacy_handoff(args, local)
                         elif local.get("legacy_retired"):
                             using_v2 = True
                             summary = v2.status(local)
