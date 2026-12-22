@@ -120,6 +120,19 @@ event keys for existing facts. v2 counts completed Grok turns and omits
 context-size totals, which v1 historically counted. The v1 Grok, Claude,
 and Codex parsers retain their existing rules.
 
+### Source troubleshooting
+
+AntiGravity reads closed WAL databases from read-only mounts without
+creating SQLite sidecars. When a nonempty WAL exists, the probe reads a
+private copy under its state directory and cleans it up afterward. An
+unreadable or changing database remains in `incomplete_sources`.
+
+Grok, Codex and Claude skip oversized lines without usage-related markers.
+`oversized_non_usage` tracks those skips without setting source error.
+Possible usage lines are read up to 64 MiB. An oversized candidate, an
+unreadable file or an unfinished line boundary keeps the scan incomplete; malformed framed rows increment
+`events_skipped` and scanning continues.
+
 ## Multiple workspaces
 
 One machine can join several workspaces at once. Each `--profile` is an

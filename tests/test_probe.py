@@ -344,16 +344,14 @@ class ScannerTests(ProbeFixture):
             encoding="utf-8",
         )
         bad.write_text("{ this is not valid json }\n", encoding="utf-8")
-        with self.assertLogs("vibebar_probe.scanner", level="WARNING") as captured:
-            result = self.scanner().scan(datetime(2026, 8, 3, 6, 2, tzinfo=timezone.utc))
-        # A single malformed file is skipped, not promoted to a whole-tool error.
-        self.assertEqual(result.statuses["codex"], "error")
+        result = self.scanner().scan(datetime(2026, 8, 3, 6, 2, tzinfo=timezone.utc))
+        self.assertEqual(result.statuses["codex"], "ok")
         codex_facts = [fact for fact in result.facts if fact.tool == "codex"]
         self.assertEqual(len(codex_facts), 1)
         self.assertEqual(codex_facts[0].input_tokens, 50)
         self.assertEqual(codex_facts[0].output_tokens, 10)
         # The skip is recorded, never swallowed silently.
-        self.assertTrue(any("codex" in line for line in captured.output))
+        self.assertEqual(result.skipped_events, 1)
 
     def test_read_refuses_symlink_swapped_after_validation(self) -> None:
         root = self.home / ".codex/sessions/example"

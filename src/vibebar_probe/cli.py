@@ -28,7 +28,7 @@ from .profile import (
     profile_state,
     validate_profile,
 )
-from .scanner import UsageScanner
+from .scanner import AntigravityCache, UsageScanner
 from .state import ProbeState
 from .transport import RelayClient
 from . import __version__
@@ -149,6 +149,8 @@ def _cycle(
     identity_path: str,
     state: ProbeState,
     follower: CoreKeyFollower | None = None,
+    *,
+    antigravity_cache: AntigravityCache | None = None,
 ) -> tuple[ProbeConfig, dict[str, object]]:
     """Run one scan/enqueue/upload cycle; return the configuration to reuse.
 
@@ -159,7 +161,8 @@ def _cycle(
     if follower is not None:
         config = follower.refresh(config, state)
     identity = load_identity(identity_path)
-    scanner = UsageScanner(config, identity.identifier_secret, state.register_source)
+    scanner = UsageScanner(config, identity.identifier_secret, state.register_source,
+                           state_directory=state.path.absolute().parent, antigravity_cache=antigravity_cache)
     scanned_at = timestamp()
     result = scanner.scan()
     changed = state.record_facts(result.facts)
@@ -169,6 +172,7 @@ def _cycle(
         "facts_observed": len(result.facts),
         "events_skipped": result.skipped_events, "fields_truncated": result.truncated_fields,
         "incomplete_sources": result.incomplete_sources,
+        "oversized_non_usage": result.oversized_non_usage,
     }
     # The fact list is no longer needed while rendering and sealing a batch.
     del result
@@ -497,6 +501,7 @@ def _run(args, path):
     running, warned = True, False
     follower = CoreKeyFollower(args.config)
     drain = LegacyDrain()
+    antigravity_cache = AntigravityCache()
 
     def stop(_signum, _frame):
         nonlocal running
@@ -526,7 +531,7 @@ def _run(args, path):
                         raise wire.Rejected("keys_unavailable") from exc
                     state = ProbeState(args.state)
                     try:
-                        _, legacy = _cycle(config, args.identity, state, follower)
+                        _, legacy = _cycle(config, args.identity, state, follower, antigravity_cache=antigravity_cache)
                     finally:
                         state.close()
                     interval = config.scan_interval_seconds
@@ -564,7 +569,7 @@ def _run(args, path):
                                 elif legacy_active and durable != "active":
                                     _legacy_continuation(args.state, "active")
                                 try:
-                                    v2.run_cycle(local, stopping=lambda: not running)
+                                    v2.run_cycle(local, stopping=lambda: not running, antigravity_cache=antigravity_cache)
                                 finally:
                                     if running and legacy_active:
                                         _continue_legacy(local, attempt_legacy, drain,

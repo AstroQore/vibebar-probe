@@ -116,3 +116,4 @@ class ScanResult:
     inherited_events: int = 0
     incomplete_sources: dict[str, int] = field(default_factory=dict)
     omitted_total_only: int = 0
+    oversized_non_usage: int = 0

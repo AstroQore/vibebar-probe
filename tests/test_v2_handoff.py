@@ -37,7 +37,7 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(ingest().statuses["codex"], "ok")
             before = list(local.changed_usage())
             path.write_text("{bad}\n")
-            self.assertEqual(ingest().statuses["codex"], "error")
+            self.assertEqual(ingest().statuses["codex"], "ok")
             self.assertEqual(list(local.changed_usage()), before)
 
     def test_codex_matches_raw_counts_and_keeps_cached_only_response(self):

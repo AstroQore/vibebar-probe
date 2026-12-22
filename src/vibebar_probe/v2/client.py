@@ -494,6 +494,7 @@ def status(local):
     state = local.get("status", "pairing_pending" if local.get("legacy_retired") else "not_configured")
     return {"protocol_version": 2, "device_id": local.get("joined"),
             "events_skipped": local.get("events_skipped", 0),
+            "oversized_non_usage": local.get("oversized_non_usage", 0),
             "incomplete_sources": local.get("incomplete_sources", {}),
             "grok_total_only_omitted": local.get("grok_total_only_omitted", 0),
             "fields_truncated": local.get("fields_truncated", 0),
@@ -751,7 +752,11 @@ class Writer:
         task = Future()
         def collect():
             try:
-                result = UsageScanner(config, getattr(self, "scan_secret", self.secret), plan.register, v2=True, rollout_copies=copies).scan()
+                result = UsageScanner(
+                    config, getattr(self, "scan_secret", self.secret), plan.register, v2=True, rollout_copies=copies,
+                    state_directory=Path(self.local.path).absolute().parent,
+                    antigravity_cache=getattr(self, "antigravity_cache", None),
+                ).scan()
                 task.set_result((result, plan))
             except BaseException as exc:
                 task.set_exception(exc)
@@ -833,6 +838,7 @@ class Writer:
         with self.local.db:
             self.local.set("sources", sources)
             self.local.set("events_skipped", skipped)
+            self.local.set("oversized_non_usage", result.oversized_non_usage)
             self.local.set("incomplete_sources", {HARNESSES[tool]: count for tool, count in result.incomplete_sources.items()})
             self.local.set("grok_total_only_omitted", result.omitted_total_only)
             self.local.set("fields_truncated", result.truncated_fields)
@@ -898,12 +904,13 @@ def normalize_handoff(local):
         local.db.executemany("DELETE FROM meta WHERE key = ?", ((key,) for key in old_keys))
 
 
-def run_cycle(local, *, stopping=lambda: False, marker_only=False):
+def run_cycle(local, *, stopping=lambda: False, marker_only=False, antigravity_cache=None):
     if local.get("status") not in STOPPED:
         try:
             normalize_handoff(local)
             writer = Writer(local)
             writer.stopping = stopping
+            writer.antigravity_cache = antigravity_cache
             state = writer.cycle(marker_only=marker_only)
         except RelayError as exc:
             state = "revoked" if exc.status == 401 else "relay_unreachable" if exc.status >= 500 else "relay_rejected"

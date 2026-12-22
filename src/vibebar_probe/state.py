@@ -29,7 +29,7 @@ class OutboxBatch:
 
 class ProbeState:
     def __init__(self, path: str) -> None:
-        target = Path(path)
+        target = self.path = Path(path)
         old_umask = os.umask(0o077)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)

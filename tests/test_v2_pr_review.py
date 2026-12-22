@@ -113,7 +113,7 @@ class WriterReviewTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.touch()
         paths[0].write_text(json.dumps(event) + "\n")
-        paths[1].write_text(json.dumps({"synthetic": "x" * 2048}) + "\n")
+        paths[1].write_text(json.dumps({"sessionUpdate": "turn_completed", "synthetic": "x" * 2048}) + "\n")
         observations = [_observation("grok", path, bytes(32)) for path in paths]
         legacy = ProbeState(str(self.root / "legacy.sqlite"))
         try:
@@ -133,7 +133,7 @@ class WriterReviewTests(unittest.TestCase):
         for count in (1, 2):
             if count == 2:
                 paths[1].write_text(json.dumps(event) + "\n")
-            with patch("vibebar_probe.scanner.MAX_JSONL_LINE_BYTES", 1024):
+            with patch("vibebar_probe.scanner.MAX_USAGE_LINE_BYTES", 1024):
                 result = UsageScanner(self.settings, bytes(32), lambda _: 1, v2=True).scan()
             report = client.legacy_file_check(self.root / "legacy.sqlite", hour, result)
             self.assertEqual(report["missing_files"], 2 - count)

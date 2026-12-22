@@ -134,27 +134,46 @@ pseudonyms. Provider credentials, transcripts and raw session identifiers
 stay local.
 
 The v2 Grok reader counts completed turns. It skips inherited fork history
-and deduplicates turns by event ID and model. Oversized or invalid lines
-increment `events_skipped`; an unfinished final line is retried on the next
-scan. Model metadata errors fall back without discarding turn usage.
+and deduplicates turns by event ID and model. Model metadata errors fall back
+without discarding turn usage.
 `grok_total_only_omitted` counts context-size snapshots intentionally
 excluded from v2. v1 historically used their deltas as token totals.
 
-The AntiGravity reader in both modes opens each database read-only, including visible WAL
-frames. It uses an absolute request time, a matching model step, or the
+The AntiGravity reader uses an immutable, read-only SQLite connection when
+the WAL is absent or empty. With a nonempty WAL, it copies the database and
+WAL into a mode-0700 temporary directory beside the configured probe state
+database, normally under `/var/lib/vibebar-probe`. SQLite builds its WAL index
+in that private directory, and the probe removes the copy after reading.
+The reader never opens the original database in a mode that creates WAL
+sidecars. If source fingerprints change during the copy or an immutable read,
+the scan keeps prior usage and retries the database on a later cycle. The
+daemon caches successful decodes in memory, keyed by database and WAL file
+identity, size, mtime and ctime. The cache holds up to 2,048 databases and
+40,000 rows. It is discarded at restart.
+
+AntiGravity uses an absolute request time, a matching model step, or the
 trajectory start plus relative milliseconds, in that order. Cache reads are
 per request. Output uses the recorded output count, with reasoning plus tool
 tokens as a fallback when output is zero. A damaged database does not prevent
 reading its siblings. A partial replacement keeps the previous generation.
 
-`incomplete_sources` counts affected Grok files and AntiGravity databases
-per harness in both protocols. A partially read source reports the wire-compatible
-`error` status and retains valid sibling facts. It does not count as complete
-for legacy retirement. Manual handoff reports include the incomplete-source
-counts and verify required files individually against complete observations. Codex deduplicates copied plain rollouts across live and
+In both protocols, the Grok, Codex and Claude readers check long JSONL
+lines for usage-related markers. Large lines without them increment
+`oversized_non_usage` and do not affect source completeness. Candidate
+lines up to 64 MiB are parsed; a candidate over the cap or an unreadable
+file counts as incomplete. A malformed framed row increments
+`events_skipped` and leaves later rows readable. An unfinished tail is
+retried on the next scan. A damaged or incomplete replacement does not
+reconcile away its prior v2 records.
+
+`incomplete_sources` counts affected files or databases per harness. A
+partially read source reports the wire-compatible `error` status, retains
+valid sibling facts and does not qualify as complete for legacy retirement.
+Manual handoff checks required files individually against complete
+observations. Codex deduplicates copied plain rollouts across live and
 archived directories. Compressed `.jsonl.zst` rollouts and guardian copies
 are outside this reader. Claude keeps the final update for a response within
-a transcript. The Grok, Codex, and Claude changes apply only to v2.
+a transcript. These counting and deduplication rules apply only to v2.
 
 The AntiGravity v1 producer keeps the existing event key for each request.
 It reports parser version 4, queues recovered facts and corrections at new

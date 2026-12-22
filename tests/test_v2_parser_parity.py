@@ -34,7 +34,8 @@ class ParserParityTests(unittest.TestCase):
 
     def scan(self, *, v2=True, local=None):
         plan = local.source_plan() if local else None
-        result = UsageScanner(self.config, bytes(32), plan.register if plan else lambda _: 1, v2=v2).scan()
+        result = UsageScanner(self.config, bytes(32), plan.register if plan else lambda _: 1,
+                              v2=v2, state_directory=self.root).scan()
         if local:
             local.ingest(result.facts, "", plan=plan, sources=result.sources)
         return result
@@ -121,7 +122,8 @@ class ParserParityTests(unittest.TestCase):
         self.assertEqual([fact.input_tokens for fact in result.facts], [12, 12, 12])
         self.assertTrue(all(fact.portable_id is None for fact in result.facts))
         self.assertEqual(result.statuses["grok"], "error")
-        self.assertEqual(result.skipped_events, 2)
+        self.assertEqual(result.skipped_events, 1)
+        self.assertEqual(result.oversized_non_usage, 1)
         self.assertEqual(result.inherited_events, 1)
         self.assertEqual(result.omitted_total_only, 1)
         self.assertEqual(result.incomplete_sources["grok"], 1)
