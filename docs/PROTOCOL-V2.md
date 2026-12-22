@@ -164,9 +164,10 @@ reading its siblings. A partial replacement keeps the previous generation.
 In both protocols, the Grok, Codex and Claude readers check long JSONL
 lines for usage-related markers. Large lines without them increment
 `oversized_non_usage` and do not affect source completeness. Candidate
-lines are capped at 16 MiB. At 1 MiB the scanner projects away long string
-values unrelated to usage before JSON decoding and limits the retained
-JSON to 2 MiB. Oversized retained fields, a candidate above the input cap,
+lines are capped at 16 MiB. v1 keeps the legacy full decode through
+8 MiB. Larger v1 rows and v2 rows from 1 MiB use a path-aware projection
+that discards unrelated values and caps retained JSON at 2 MiB. Grok
+timeline rows and auxiliary model/fork metadata are limited to 1 MiB. Oversized retained fields, a candidate above the input cap,
 or an unreadable
 file counts as incomplete. A malformed framed row increments
 `events_skipped` and leaves later rows readable. An unfinished tail is
@@ -188,11 +189,18 @@ time. v2 stages normalized facts in a private temporary file under its
 state directory before applying the scan to the ledger. It sorts encoded
 hour rows and materializes only the current output part. A v2 Codex or
 Claude file with malformed rows reports incomplete while retaining the
-readable facts. A durable scan guard quarantines the inode of a large JSON row that
-was being parsed when the previous process exited. Status marks that file
-incomplete while other sources and the v1 outbox continue. Replace that
-file, or stop the probe and remove the profile's `probe.sqlite3.scan-guard`
-after investigating the offending input.
+readable facts. A scan guard quarantines a row after three consecutive
+unexpected interruptions at the same file identity, byte offset, and length.
+A successful parse clears its count. On normal shutdown the worker stops
+or the stop path clears the active marker without incrementing the count.
+Other rows, including later appends, remain readable. After a skipped
+v1 Grok cumulative sample, the next sample establishes a baseline instead
+of absorbing an unknown delta into a new event. Status reports
+`quarantined_rows` by source. Investigate the row before stopping the probe
+and removing the profile's `probe.sqlite3.scan-guard` to retry it.
+The full v1 decode can use more memory on unusually dense legacy rows.
+A crash leaves the already-sealed outbox eligible for upload before the
+next scan.
 
 An incomplete replacement AntiGravity database preserves its previous
 generation by default. For an inspected replacement with some readable

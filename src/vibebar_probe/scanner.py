@@ -15,7 +15,7 @@ import time
 import zlib
 from collections import Counter, OrderedDict, defaultdict, deque
 from contextlib import closing, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
@@ -38,20 +38,43 @@ MAX_USAGE_LINE_BYTES = 16 * 1024 * 1024
 PROJECT_USAGE_AT_BYTES = 1024 * 1024
 MAX_PROJECTED_USAGE_BYTES = 2 * 1024 * 1024
 JSON_STRING_SPECIAL = re.compile(rb'["\\\x00-\x1f]')
-JSON_QUOTE = re.compile(rb'"')
 JSON_HEX = re.compile(rb"[0-9a-fA-F]{4}")
-USAGE_TEXT_KEYS = frozenset({
-    b"type", b"model", b"model_name", b"modelId", b"model_id", b"sessionUpdate",
-    b"sessionId", b"session_id", b"id", b"response_id", b"eventId", b"requestId",
-    b"ordinal", b"timestamp", b"agentTimestampMs", b"service_tier", b"speed",
-    b"limit_id", b"stop_reason", b"other", b"thread_source",
-})
+JSON_SPACE = re.compile(rb"[ \t\r\n]*")
+JSON_ATOM = re.compile(rb'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|NaN|Infinity|-Infinity')
+GROK_METADATA_BYTES = 1024 * 1024
+
+
+def _fields_used(names, **nested):
+    return dict.fromkeys(names.split()) | nested
+
+
+_CODEX_COUNTS = _fields_used("input_tokens output_tokens cached_input_tokens cache_read_input_tokens service_tier")
+_GROK_COUNTS = _fields_used("inputTokens outputTokens cachedReadTokens cacheCreationTokens")
+_GROK_META = _fields_used("agentTimestampMs eventId totalTokens modelId model_id")
+_USAGE_SHAPES = {
+    "codex": _fields_used("type timestamp ordinal model service_tier", payload=_fields_used(
+        "type model id response_id service_tier subagent_history_start_ordinal thread_source",
+        info=_fields_used("model model_name service_tier", total_token_usage=_CODEX_COUNTS, last_token_usage=_CODEX_COUNTS),
+        usage=_CODEX_COUNTS, rate_limits=_fields_used("limit_id"),
+        source=_fields_used("", subagent=_fields_used("other")), thread_settings=_fields_used("service_tier"))),
+    "claude": _fields_used("type timestamp requestId sessionId session_id isSidechain",
+        metadata=_fields_used("sessionId"), message=_fields_used("id model", metadata=_fields_used("sessionId"),
+        usage=_fields_used("input_tokens output_tokens cache_read_input_tokens cache_creation_input_tokens speed service_tier",
+                           cache_creation=_fields_used("ephemeral_1h_input_tokens")))),
+    "grok": _fields_used("timestamp model_id modelId", _meta=_GROK_META, params=_fields_used("sessionId",
+        _meta=_GROK_META, update=_fields_used("sessionUpdate stop_reason",
+        usage=_GROK_COUNTS | {"modelUsage": {None: _GROK_COUNTS}}))),
+}
 USAGE_MARKERS = {
     "codex": (b'"token_count"', b'"token_usage_record"', b'"session_meta"',
               b'"turn_context"', b'"task_started"', b'"thread_settings_applied"'),
     "claude": (b'"assistant"', b'"usage"'),
     "grok": (b'"turn_completed"',),
 }
+
+
+class ScanStopped(Exception):
+    pass
 
 
 class ParserError(ValueError):
@@ -140,15 +163,13 @@ def _jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
         with os.fdopen(descriptor, "rb") as handle:
             while True:
                 offset = handle.tell()
-                line = handle.readline(MAX_JSONL_LINE_BYTES + 1)
+                line = handle.readline(GROK_METADATA_BYTES + 1)
                 if not line or not line.endswith(b"\n"):
-                    if len(line) <= MAX_JSONL_LINE_BYTES:
+                    if len(line) <= GROK_METADATA_BYTES:
                         return
-                    while line and not line.endswith(b"\n"):
-                        line = handle.readline(MAX_JSONL_LINE_BYTES + 1)
-                    continue
-                if len(line) > MAX_JSONL_LINE_BYTES:
-                    continue
+                    return
+                if len(line) > GROK_METADATA_BYTES:
+                    return
                 try:
                     value = json.loads(line)
                 except (ValueError, RecursionError):
@@ -165,37 +186,48 @@ class UsageRead:
     skipped: int = 0
     oversized_non_usage: int = 0
     incomplete: bool = False
+    quarantined: int = 0
+    gaps: list[int] = field(default_factory=list)
 
 
 class UsageProjectionError(ValueError):
     pass
 
 
-def _project_large_usage_row(line):
-    """Remove long, unused string values before Python decodes the JSON.
+def _project_large_usage_row(line, tool=None, *, stopping=lambda: False):
+    """Parse the structure without materializing unused keys or subtrees."""
+    shape = _USAGE_SHAPES[tool] if tool else {
+        key: value for fields in _USAGE_SHAPES.values() for key, value in fields.items()
+    }
+    # json.loads(bytes) accepts UTF-8 encoded lone surrogates. Validate in
+    # bounded chunks with the same policy, including discarded content.
+    decoder = codecs.getincrementaldecoder("utf-8")("surrogatepass")
+    for offset in range(0, len(line), 65536):
+        if stopping():
+            raise ScanStopped()
+        decoder.decode(line[offset:offset + 65536])
+    decoder.decode(b"", final=True)
+    out = bytearray()
+    discard = object()
 
-    Keep structure, all keys, and every field the usage readers consult.
-    Refuse oversized retained fields and structures instead of guessing.
-    """
-    prefix = 0
-    result = bytearray()
-    key = None
-    cursor = 0
-    while True:
-        quote_match = JSON_QUOTE.search(line, cursor)
-        if quote_match is None:
-            break
-        start = quote_match.start()
-        cursor = quote_match.end()
+    def emit(value):
+        if len(out) + len(value) > MAX_PROJECTED_USAGE_BYTES:
+            raise UsageProjectionError("large retained usage structure")
+        out.extend(value)
+
+    def string(start):
+        cursor = start + 1
         while True:
+            if stopping():
+                raise ScanStopped()
             match = JSON_STRING_SPECIAL.search(line, cursor)
             if match is None:
                 raise ValueError("unterminated JSON string")
             cursor = match.end()
             character = match[0]
             if character == b'"':
-                break
-            if character != b"\\" or cursor >= len(line):
+                return cursor
+            if character[0] != 92 or cursor >= len(line):
                 raise ValueError("invalid JSON string")
             escape = line[cursor]
             cursor += 1
@@ -203,38 +235,89 @@ def _project_large_usage_row(line):
                 if not JSON_HEX.match(line, cursor):
                     raise ValueError("invalid JSON unicode escape")
                 cursor += 4
-            elif escape not in b'"\\/bfnrt':
+            elif escape not in (34, 92, 47, 98, 102, 110, 114, 116):
                 raise ValueError("invalid JSON escape")
-        end = cursor
-        separator = end
-        while separator < len(line) and line[separator] in b" \t\r\n":
-            separator += 1
-        is_key = separator < len(line) and line[separator] == ord(":")
-        if is_key:
-            if end - start > 4096:
-                raise UsageProjectionError("large JSON key")
-            key = json.loads(bytes(line[start:end])).encode("utf-8", "surrogatepass")
-        elif end - start > 4096:
-            if key in USAGE_TEXT_KEYS:
-                raise UsageProjectionError("large retained usage field")
-            # Validate UTF-8 without decoding the whole discarded value
-            # into one potentially four-byte-wide Python string.
-            decoder = codecs.getincrementaldecoder("utf-8")()
-            for offset in range(start, end, 65536):
-                decoder.decode(line[offset:min(offset + 65536, end)])
-            decoder.decode(b"", final=True)
-            if len(result) + start - prefix + 2 > MAX_PROJECTED_USAGE_BYTES:
-                raise UsageProjectionError("large retained usage structure")
-            result.extend(memoryview(line)[prefix:start])
-            result.extend(b'""')
-            prefix = end
-    if len(result) + len(line) - prefix > MAX_PROJECTED_USAGE_BYTES:
-        raise UsageProjectionError("large retained usage structure")
-    result.extend(memoryview(line)[prefix:])
-    return result
+
+    def space(cursor):
+        return JSON_SPACE.match(line, cursor).end()
+
+    def value(cursor, fields):
+        if stopping():
+            raise ScanStopped()
+        cursor = space(cursor)
+        head = line[cursor:cursor + 1]
+        if head == b"{":
+            # An object in a scalar field is still represented as an object,
+            # but none of its members are used by the scanner.
+            keep = fields is not discard
+            members = fields if isinstance(fields, dict) else {}
+            if keep:
+                emit(b"{")
+            cursor = space(cursor + 1)
+            first = True
+            if line[cursor:cursor + 1] != b"}":
+                while True:
+                    if line[cursor:cursor + 1] != b'"':
+                        raise ValueError("JSON object key required")
+                    end = string(cursor)
+                    selected = discard
+                    if members:
+                        if end - cursor <= 4096:
+                            key = json.loads(bytes(line[cursor:end]))
+                            selected = members.get(key, members.get(None, discard))
+                        elif None in members:
+                            raise UsageProjectionError("large retained model key")
+                    if selected is not discard:
+                        if not first:
+                            emit(b",")
+                        emit(line[cursor:end])
+                        emit(b":")
+                        first = False
+                    cursor = space(end)
+                    if line[cursor:cursor + 1] != b":":
+                        raise ValueError("JSON colon required")
+                    cursor = space(value(cursor + 1, selected))
+                    if line[cursor:cursor + 1] != b",":
+                        break
+                    cursor = space(cursor + 1)
+                if line[cursor:cursor + 1] != b"}":
+                    raise ValueError("JSON object did not close")
+            if keep:
+                emit(b"}")
+            return cursor + 1
+        if head == b"[":
+            # None of the usage projections iterate arrays. Validate and
+            # discard elements without inheriting the previous object's key.
+            if fields is not discard:
+                emit(b"[]")
+            cursor = space(cursor + 1)
+            if line[cursor:cursor + 1] != b"]":
+                while True:
+                    cursor = space(value(cursor, discard))
+                    if line[cursor:cursor + 1] != b",":
+                        break
+                    cursor += 1
+                if line[cursor:cursor + 1] != b"]":
+                    raise ValueError("JSON array did not close")
+            return cursor + 1
+        if head == b'"':
+            end = string(cursor)
+        else:
+            atom = JSON_ATOM.match(line, cursor)
+            if atom is None:
+                raise ValueError("invalid JSON value")
+            end = atom.end()
+        if fields is not discard:
+            emit(line[cursor:end])
+        return end
+
+    start = 3 if bytes(line[:3]) == bytes((239, 187, 191)) else 0
+    if space(value(start, shape)) != len(line):
+        raise ValueError("extra JSON data")
+    return out
 
 
-def _usage_jsonl(path, markers, read, guard=None):
+def _usage_jsonl(path, markers, read, guard=None, *, tool=None, v2=True):
     """Bounded framing, with a second read only for large candidate records."""
     descriptor = _open_regular(path)
     if descriptor is None:
@@ -244,11 +327,11 @@ def _usage_jsonl(path, markers, read, guard=None):
     try:
         with os.fdopen(descriptor, "rb") as handle:
             info = os.fstat(handle.fileno())
-            key = f"{info.st_dev}:{info.st_ino}"
-            if guard and guard.blocked(key):
-                raise ParserError("quarantined after an interrupted large-row parse")
+            identity = f"{info.st_dev}:{info.st_ino}"
             scratch = None
             while True:
+                if guard and guard.stopping:
+                    raise ScanStopped()
                 offset = handle.tell()
                 line = handle.readline(soft_limit + 1)
                 if not line:
@@ -258,6 +341,8 @@ def _usage_jsonl(path, markers, read, guard=None):
                     candidate = any(marker in line for marker in markers)
                     suffix = line[-overlap:]
                     while not line.endswith(b"\n"):
+                        if guard and guard.stopping:
+                            raise ScanStopped()
                         line = handle.readline(64 * 1024)
                         if not line:
                             read.incomplete = True
@@ -266,18 +351,27 @@ def _usage_jsonl(path, markers, read, guard=None):
                         candidate = candidate or any(marker in joined for marker in markers)
                         suffix = joined[-overlap:]
                     end = handle.tell()
-                    if not candidate:
+                    if not candidate and (v2 or end - offset > MAX_JSONL_LINE_BYTES):
                         read.oversized_non_usage += 1
                         continue
                     if end - offset > MAX_USAGE_LINE_BYTES:
                         read.skipped += 1
                         read.incomplete = True
+                        read.gaps.append(offset)
                         continue
                 if not line.endswith(b"\n"):
                     read.incomplete = True
                     return
+                size = end - offset if large else len(line)
+                key = f"{identity}:{offset}:{size}"
+                if guard and guard.blocked(key):
+                    read.quarantined += 1
+                    read.incomplete = True
+                    read.gaps.append(offset)
+                    continue
+                project = size >= PROJECT_USAGE_AT_BYTES and (v2 or size > MAX_JSONL_LINE_BYTES)
                 try:
-                    with guard.processing(key) if guard and (large or len(line) >= PROJECT_USAGE_AT_BYTES) else nullcontext():
+                    with guard.processing(key, tool) if guard and (large or project) else nullcontext():
                         if large:
                             if guard:
                                 scratch = guard.buffer()
@@ -287,15 +381,16 @@ def _usage_jsonl(path, markers, read, guard=None):
                             with memoryview(scratch)[:end - offset] as raw:
                                 if handle.readinto(raw) != len(raw) or raw[-1] != 10:
                                     raise UsageProjectionError("source changed while reading a long usage row")
-                                line = _project_large_usage_row(raw) if len(raw) >= PROJECT_USAGE_AT_BYTES else bytes(raw)
-                        elif len(line) >= PROJECT_USAGE_AT_BYTES:
-                            line = _project_large_usage_row(line)
+                                line = _project_large_usage_row(raw, tool, stopping=lambda: bool(guard and guard.stopping)) if project else bytes(raw)
+                        elif project:
+                            line = _project_large_usage_row(line, tool, stopping=lambda: bool(guard and guard.stopping))
                         value = json.loads(line)
-                except UsageProjectionError:
+                except (UsageProjectionError, RecursionError, UnicodeDecodeError):
                     read.skipped += 1
                     read.incomplete = True
+                    read.gaps.append(offset)
                     continue
-                except (ValueError, RecursionError):
+                except ValueError:
                     read.skipped += 1
                     continue
                 finally:
@@ -375,33 +470,126 @@ def validate_state_directory(directory, home):
 
 
 class ScanGuard:
-    """Quarantine the inode of a large parse interrupted by process death."""
+    """Count interrupted parses by file identity, byte offset, and row length."""
+
+    MAX_STATE = 65536
+    TOOLS = {"codex", "claude", "grok", "antigravity"}
+    KEY = re.compile(r"[0-9]{1,20}(?::[0-9]{1,20}){3}")
 
     def __init__(self, state_path):
         self.path = Path(str(state_path) + ".scan-guard")
-        self.state = {"active": None, "blocked": []}
+        self.state = {"version": 2, "active": None, "attempts": {}}
         self.lock = Lock()
+        self.io_lock = Lock()
         self.scratch = None
+        self.stopping = False
+        self._clean_temporary()
         descriptor = _open_regular(self.path)
         if descriptor is not None:
-            with os.fdopen(descriptor, "rb") as handle:
-                self.state = json.loads(handle.read(65536))
+            try:
+                with os.fdopen(descriptor, "rb") as handle:
+                    raw = handle.read(self.MAX_STATE + 1)
+                if len(raw) > self.MAX_STATE:
+                    raise ValueError("oversized scan guard")
+                previous = json.loads(raw)
+                if not self._valid(previous):
+                    raise ValueError("invalid scan guard")
+                self.state = previous
+            except (OSError, ValueError, RecursionError):
+                logger.warning("ignoring invalid scan-guard state")
+                try:
+                    self.path.replace(self.path.with_name(self.path.name + f".invalid-{time.time_ns()}"))
+                except OSError:
+                    logger.warning("could not preserve invalid scan-guard state")
         if self.state["active"] is not None:
-            self.state["blocked"] = (self.state["blocked"] + [self.state["active"]])[-128:]
+            key, tool = self.state["active"]
+            attempts = self.state["attempts"]
+            count = attempts.pop(key, [0, tool])[0]
+            attempts[key] = [min(3, count + 1), tool]
+            while len(attempts) > 128:
+                del attempts[next(iter(attempts))]
             self.state["active"] = None
             self._save()
 
-    def _save(self):
-        with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=".scan-guard-", delete=False) as handle:
-            stage = Path(handle.name)
-            handle.write(json.dumps(self.state).encode("ascii"))
+    @classmethod
+    def _valid(cls, state):
+        def valid_key(key, tool):
+            return isinstance(key, str) and cls.KEY.fullmatch(key) and isinstance(tool, str) and tool in cls.TOOLS
+
+        if not isinstance(state, dict) or state.keys() != {"version", "active", "attempts"} or state["version"] != 2:
+            return False
+        active, attempts = state["active"], state["attempts"]
+        if active is not None and (not isinstance(active, list) or len(active) != 2 or not valid_key(*active)):
+            return False
+        return isinstance(attempts, dict) and len(attempts) <= 128 and all(
+            isinstance(value, list) and len(value) == 2 and type(value[0]) is int and 1 <= value[0] <= 3
+            and valid_key(key, value[1]) for key, value in attempts.items()
+        )
+
+    def _clean_temporary(self):
+        prefix = self.path.name + ".tmp-"
         try:
+            for path in self.path.parent.iterdir():
+                if path.name.startswith(prefix) or re.fullmatch(r"\.scan-guard-[a-z0-9_]{8}", path.name):
+                    info = path.lstat()
+                    if S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not (info.st_mode & 0o077):
+                        path.unlink()
+        except OSError:
+            logger.warning("could not clear scan-guard temporary files")
+
+    def _save(self):
+        stage = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=self.path.name + ".tmp-", delete=False) as handle:
+                stage = Path(handle.name)
+                handle.write(json.dumps(self.state).encode("ascii"))
             stage.replace(self.path)
+        except OSError:
+            logger.warning("could not write scan guard; dropping the old on-disk marker")
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("could not remove the old on-disk scan marker")
         finally:
-            stage.unlink(missing_ok=True)
+            if stage is not None:
+                try:
+                    stage.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def blocked(self, key):
-        return key in self.state["blocked"]
+        return self.state["attempts"].get(key, [0])[0] >= 3
+
+    def counts(self):
+        return dict(Counter(tool for count, tool in self.state["attempts"].values() if count >= 3))
+
+    @classmethod
+    def status_counts(cls, state_path):
+        descriptor = _open_regular(Path(str(state_path) + ".scan-guard"))
+        if descriptor is None:
+            return {}
+        try:
+            with os.fdopen(descriptor, "rb") as handle:
+                raw = handle.read(cls.MAX_STATE + 1)
+            if len(raw) <= cls.MAX_STATE:
+                state = json.loads(raw)
+                if cls._valid(state):
+                    return dict(Counter(tool for count, tool in state["attempts"].values() if count >= 3))
+        except (OSError, ValueError, RecursionError):
+            pass
+        return {}
+
+    def request_stop(self):
+        # Signal handlers only set this flag. The worker or the CLI clears
+        # the marker outside the handler and never starts another parse.
+        self.stopping = True
+
+    def finish_stop(self):
+        self.request_stop()
+        with self.lock:
+            if self.state["active"] is not None:
+                self.state["active"] = None
+                self._save()
 
     def buffer(self):
         if self.scratch is None:
@@ -409,15 +597,23 @@ class ScanGuard:
         return self.scratch
 
     @contextmanager
-    def processing(self, key):
-        with self.lock:
-            self.state["active"] = key
-            self._save()
+    def processing(self, key, tool):
+        with self.io_lock:
+            with self.lock:
+                if self.stopping:
+                    raise ScanStopped()
+                self.state["active"] = [key, tool]
+                self._save()
+            success = False
             try:
                 yield
+                success = True
             finally:
-                self.state["active"] = None
-                self._save()
+                with self.lock:
+                    self.state["active"] = None
+                    if success:
+                        self.state["attempts"].pop(key, None)
+                    self._save()
 
 
 class AntigravityCache:
@@ -573,6 +769,8 @@ class UsageScanner:
             ("antigravity", self._scan_antigravity),
             ("grok", self._scan_grok),
         ):
+            if self.scan_guard and self.scan_guard.stopping:
+                raise ScanStopped()
             try:
                 tool_facts, tool_sources, status = callback(observed)
             except sqlite3.OperationalError as error:
@@ -591,14 +789,15 @@ class UsageScanner:
                 del tool_facts
                 sources.extend(tool_sources)
                 statuses[tool] = "error" if self.incomplete_sources.get(tool) else status
-        return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events, self.truncated_fields, self.inherited_events, self.incomplete_sources, self.omitted_total_only, self.oversized_non_usage)
+        return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events, self.truncated_fields, self.inherited_events, self.incomplete_sources, self.omitted_total_only, self.oversized_non_usage,
+                          self.scan_guard.counts() if self.scan_guard else {})
 
     def _usage_rows(self, path, tool, read):
         markers = USAGE_MARKERS[tool]
         if tool == "grok" and not self.v2:
             markers += (b'"totalTokens"',)
         try:
-            yield from _usage_jsonl(path, markers, read, self.scan_guard)
+            yield from _usage_jsonl(path, markers, read, self.scan_guard, tool=tool, v2=self.v2)
         finally:
             self.skipped_events += read.skipped
             self.oversized_non_usage += read.oversized_non_usage
@@ -1053,7 +1252,12 @@ class UsageScanner:
                 continue
             incomplete += read.incomplete
             previous: int | None = None
+            previous_offset = -1
             for epoch, offset, total, model in sorted(snapshots):
+                if any(previous_offset < gap < offset for gap in read.gaps):
+                    previous, previous_offset = total, offset
+                    continue
+                previous_offset = offset
                 delta = total if previous is None or total < previous else total - previous
                 previous = total
                 if delta <= 0:
@@ -1081,7 +1285,8 @@ class UsageScanner:
             return None, False
         try:
             with os.fdopen(descriptor, "rb") as handle:
-                value = json.loads(handle.read(MAX_JSONL_LINE_BYTES + 1))
+                data = handle.read(GROK_METADATA_BYTES + 1)
+                value = json.loads(data) if len(data) <= GROK_METADATA_BYTES else None
             if not isinstance(value, dict):
                 return None, False
             created = value.get("created_at")
@@ -1242,7 +1447,12 @@ class UsageScanner:
             if not path.is_file() or path.is_symlink():
                 continue
             try:
-                value = json.loads(path.read_text(encoding="utf-8"))
+                descriptor = _open_regular(path)
+                if descriptor is None:
+                    continue
+                with os.fdopen(descriptor, "rb") as handle:
+                    data = handle.read(GROK_METADATA_BYTES + 1)
+                value = json.loads(data) if len(data) <= GROK_METADATA_BYTES else None
             except (OSError, ValueError, UnicodeDecodeError, RecursionError):
                 continue
             if not isinstance(value, dict):

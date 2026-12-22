@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from .. import __version__
 from ..canonical import timestamp
 from ..state import _parse_timestamp
-from ..scanner import ScanGuard, UsageScanner, validate_state_directory
+from ..scanner import ScanGuard, ScanStopped, UsageScanner, validate_state_directory
 from . import handshake, records, roster, wire
 from .local import Local, database_path, usage_spool
 from .payloads import HARNESSES, utc_hour
@@ -496,6 +496,7 @@ def status(local):
     return {"protocol_version": 2, "device_id": local.get("joined"),
             "events_skipped": local.get("events_skipped", 0),
             "oversized_non_usage": local.get("oversized_non_usage", 0),
+            "quarantined_rows": local.get("quarantined_rows", {}),
             "incomplete_sources": local.get("incomplete_sources", {}),
             "grok_total_only_omitted": local.get("grok_total_only_omitted", 0),
             "fields_truncated": local.get("fields_truncated", 0),
@@ -750,6 +751,7 @@ class Writer:
         stopping = stopping or self.stopping
         plan = self.local.source_plan()
         copies = dict(self.local.db.execute("SELECT source, digest FROM rollout_copies"))
+        guard = getattr(self, "scan_guard", None)
         task = Future()
         def collect():
             try:
@@ -757,7 +759,7 @@ class Writer:
                     config, getattr(self, "scan_secret", self.secret), plan.register, v2=True, rollout_copies=copies,
                     state_directory=Path(self.local.path).absolute().parent,
                     antigravity_cache=getattr(self, "antigravity_cache", None),
-                    scan_guard=getattr(self, "scan_guard", None),
+                    scan_guard=guard,
                 )
                 result = scanner.scan(consume=consume) if consume is not None else scanner.scan()
                 task.set_result((result, plan))
@@ -768,12 +770,15 @@ class Writer:
         started = time.monotonic()
         # The worker reads source files and an in-memory registry snapshot.
         # It owns no database connection, lock or publishing capability.
-        Thread(target=collect, daemon=True, name="probe-source-scan").start()
+        worker = Thread(target=collect, daemon=True, name="probe-source-scan")
+        worker.start()
         while not stopping():
             try:
                 result = task.result(timeout=1)
                 wire.require(not stopping(), "stopping")
                 return result
+            except ScanStopped as exc:
+                raise wire.Rejected("stopping") from exc
             except ScanTimeout:
                 if task.done():
                     raise
@@ -784,6 +789,9 @@ class Writer:
                         if not _relay_offline(exc):
                             raise
                         allow_heartbeat = False
+        if guard is not None:
+            guard.finish_stop()
+            worker.join(timeout=1)
         raise wire.Rejected("stopping")
 
     def retry_usage(self):
@@ -846,6 +854,7 @@ class Writer:
             self.local.set("sources", sources)
             self.local.set("events_skipped", skipped)
             self.local.set("oversized_non_usage", result.oversized_non_usage)
+            self.local.set("quarantined_rows", result.quarantined_rows)
             self.local.set("incomplete_sources", {HARNESSES[tool]: count for tool, count in result.incomplete_sources.items()})
             self.local.set("grok_total_only_omitted", result.omitted_total_only)
             self.local.set("fields_truncated", result.truncated_fields)

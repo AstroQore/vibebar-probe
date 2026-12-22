@@ -117,3 +117,4 @@ class ScanResult:
     incomplete_sources: dict[str, int] = field(default_factory=dict)
     omitted_total_only: int = 0
     oversized_non_usage: int = 0
+    quarantined_rows: dict[str, int] = field(default_factory=dict)

@@ -123,9 +123,13 @@ and Codex parsers retain their existing rules.
 ### Upgrading the service memory limit
 
 The bundled default and named-profile units now set `MemoryMax=512M`.
-The bundled updater replaces both installed unit files, reloads systemd,
-and restarts the active units. Existing drop-ins and parent slice limits
-still apply. The scanner is budgeted for the old 256 MiB limit as well.
+The updater overwrites both installed main units, reloads systemd and
+restarts the active units. Edits to the main units are backed up under
+`/opt/vibebar-probe/backups/units-*`; the updater restores the previous
+units on rollback. Put local settings in `*.service.d/` drop-ins. These
+survive upgrades except for the recognized legacy runtime settings that
+the updater migrates. A drop-in with `MemoryMax=256M` still overrides
+512M, and parent slice limits also apply.
 
 ### Source troubleshooting
 
@@ -138,7 +142,15 @@ Grok, Codex and Claude skip oversized lines without usage-related markers.
 `oversized_non_usage` tracks those skips without setting source error.
 Possible usage lines are read up to 16 MiB. An oversized candidate, an
 unreadable file or an unfinished line boundary keeps the scan incomplete; malformed framed rows increment
-`events_skipped` and scanning continues.
+`events_skipped` and scanning continues. v1 keeps the full JSON parse
+for rows up to 8 MiB to preserve the legacy accounting result. Larger v1
+rows and large v2 rows use a bounded usage-field projection. Auxiliary
+Grok timeline and model metadata inputs have a 1 MiB limit.
+
+`quarantined_rows` reports counts by source. Three interrupted attempts
+at the same file identity, byte offset and row length quarantine only that
+row. A clean stop does not count. Stop the probe before removing the
+profile's `probe.sqlite3.scan-guard` to retry the quarantined rows.
 
 ## Multiple workspaces
 

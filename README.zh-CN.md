@@ -95,9 +95,11 @@ v1 和 v2 都读取 AntiGravity 相对时间和逐请求缓存量。v1 会用新
 
 ### 升级服务内存上限
 
-新版默认和具名实例单元均设置 `MemoryMax=512M`。随包更新器会替换两个已安装的
-单元文件，重新加载 systemd 并重启活跃实例。现有 drop-in 和父 slice 的限制仍然
-生效，探针也继续按旧的 256 MiB 上限做内存预算。
+新版默认和具名实例单元均设置 `MemoryMax=512M`。随包更新器会覆盖两个主单元、
+重新加载 systemd 并重启活跃实例。主单元的本地编辑仅保留在
+`/opt/vibebar-probe/backups/units-*` 中，回滚会恢复旧单元。请把本地设置放在
+`*.service.d/` 的 drop-in 中；升级保留这些文件，但会迁移已识别的旧 runtime
+设置。drop-in 中的 `MemoryMax=256M` 仍会覆盖 512M，父 slice 的限制也继续生效。
 
 ### 来源排障
 
@@ -108,7 +110,13 @@ AntiGravity 可从只读挂载读取已关闭的 WAL 数据库，来源目录不
 Grok、Codex 和 Claude 的超长行会先检查用量标记。没有用量标记的行跳过并计入
 `oversized_non_usage`，来源仍可完整。可能承载用量的行按 16 MiB 上限解析；
 候选行超限、文件无法读取或行尾尚未写完时标为不完整。单条损坏的完整行计入
-`events_skipped`，后续行继续读取。
+`events_skipped`，后续行继续读取。v1 对不超过 8 MiB 的行沿用完整 JSON 解析，
+以保留旧版计数结果。较大的 v1 行及 v2 大行使用有界字段提取；Grok 辅助时间线、
+模型元数据的读取上限为 1 MiB。
+
+`quarantined_rows` 按来源显示隔离行数。同一文件身份、字节偏移和行长连续三次
+处理中断后才隔离该行，正常停止不计。调查原因后，请先停探针，再删除该 profile 的
+`probe.sqlite3.scan-guard` 来重试这些行。
 
 ## 多工作区
 

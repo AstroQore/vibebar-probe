@@ -28,7 +28,7 @@ from .profile import (
     profile_state,
     validate_profile,
 )
-from .scanner import AntigravityCache, ScanGuard, UsageScanner, clean_antigravity_snapshots, validate_state_directory
+from .scanner import AntigravityCache, ScanGuard, ScanStopped, UsageScanner, clean_antigravity_snapshots, validate_state_directory
 from .state import ProbeState
 from .transport import RelayClient, UploadResult
 from . import __version__
@@ -187,6 +187,7 @@ def _cycle(
         "events_skipped": result.skipped_events, "fields_truncated": result.truncated_fields,
         "incomplete_sources": result.incomplete_sources,
         "oversized_non_usage": result.oversized_non_usage,
+        "quarantined_rows": result.quarantined_rows,
     }
     # The fact list is no longer needed while rendering and sealing a batch.
     del result
@@ -339,6 +340,7 @@ def main() -> None:
         summary = v2.read_status(args.state) if path.exists() or path.is_symlink() else None
         if summary is None or summary["state"] == "not_configured":
             summary = _legacy_status(args)
+        summary["quarantined_rows"] = ScanGuard.status_counts(args.state)
         print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
         return
     _run(args, path)
@@ -534,6 +536,8 @@ def _run(args, path):
     def stop(_signum, _frame):
         nonlocal running
         running = False
+        if scan_guard is not None:
+            scan_guard.request_stop()
 
     if args.command == "run":
         signal.signal(signal.SIGTERM, stop)
@@ -548,6 +552,8 @@ def _run(args, path):
                 if scan_guard is None:
                     clean_antigravity_snapshots(directory)
                     scan_guard = ScanGuard(args.state)
+                    if not running:
+                        scan_guard.request_stop()
                 def legacy_cycle():
                     nonlocal interval, warned
                     if not warned:
@@ -626,6 +632,8 @@ def _run(args, path):
                 if not using_v2 and Path(args.config).exists():
                     summary["protocol_version"] = 1
                     summary = attempt_legacy()
+        except ScanStopped:
+            summary = dict(summary, state="stopping")
         except wire.Rejected as error:
             if error.code == "identity_in_use" and Path(args.config).exists():
                 pairing = v2.read_status(args.state) if path.exists() else None
@@ -645,6 +653,9 @@ def _run(args, path):
         deadline = started + interval
         while running and time.monotonic() < deadline:
             time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+    if scan_guard is not None:
+        scan_guard.finish_stop()
 
 
 if __name__ == "__main__":

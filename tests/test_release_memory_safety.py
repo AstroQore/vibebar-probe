@@ -25,7 +25,7 @@ class ReleaseMemoryTests(ProbeFixture):
         path.parent.mkdir(parents=True)
         path.write_text('{"_meta":{"totalTokens":12}}\n')
         stat = path.stat()
-        key = f"{stat.st_dev}:{stat.st_ino}"
+        key = f"{stat.st_dev}:{stat.st_ino}:0:{stat.st_size}"
         self.state.enqueue(config=self.config, identity=self.identity, source_statuses={},
                            last_scan_at="2030-01-01T12:00:00Z", force_heartbeat=True)
         calls = []
@@ -41,7 +41,7 @@ class ReleaseMemoryTests(ProbeFixture):
         def interrupted(*_, **__):
             calls.append("scan")
             # A hard process death leaves only the atomically written marker.
-            Path(str(self.state_path) + ".scan-guard").write_text(json.dumps({"active": key, "blocked": []}))
+            Path(str(self.state_path) + ".scan-guard").write_text(json.dumps({"version": 2, "active": [key, "grok"], "attempts": {}}))
             raise RuntimeError("synthetic interruption")
 
         with patch.object(cli, "RelayClient", Relay), patch.object(UsageScanner, "scan", side_effect=interrupted):
@@ -51,9 +51,8 @@ class ReleaseMemoryTests(ProbeFixture):
         self.assertEqual(self.state.status()["outbox_pending"], 0)
         guard = ScanGuard(self.state_path)
         report = UsageScanner(self.config, bytes(32), lambda _: 1, scan_guard=guard).scan()
-        self.assertEqual(report.statuses["grok"], "error")
-        self.assertEqual(report.incomplete_sources["grok"], 1)
-        self.assertTrue(ScanGuard(self.state_path).blocked(key))
+        self.assertEqual(report.statuses["grok"], "ok")
+        self.assertFalse(ScanGuard(self.state_path).blocked(key))
 
     def test_partial_replacement_opt_in_keeps_sealed_batch_and_queues_reset_first(self):
         base = SourceObservation("antigravity", "/home/example/example.db", "s" * 32, "1:2", 50)
@@ -141,5 +140,5 @@ class SnapshotBudgetTests(unittest.TestCase):
             "sessionUpdate": "turn_completed", "usage": {"inputTokens": 12}},
             "_meta": {"eventId": 'synthetic"event', "agentTimestampMs": 1893499200000}}}
         result = json.loads(_project_large_usage_row(json.dumps(row, ensure_ascii=False).encode()))
-        self.assertEqual(result["padding"], "")
+        self.assertNotIn("padding", result)
         self.assertEqual(result["params"], row["params"])
