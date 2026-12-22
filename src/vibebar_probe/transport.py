@@ -34,13 +34,13 @@ class RelayClient:
             _NoRedirect(),
         )
 
-    def upload_ready(self, state: ProbeState, *, limit: int = 25) -> UploadResult:
+    def upload_ready(self, state: ProbeState, *, limit: int = 25, force_retry: bool = False) -> UploadResult:
         delivered = deferred = permanent = 0
         endpoint = (
             f"{self.config.relay_url}/v1/workspaces/"
             f"{self.config.workspace_id}/streams/ingest/batches"
         )
-        for batch in state.ready_outbox(limit=limit):
+        for batch in state.ready_outbox(limit=limit, force_retry=force_retry):
             request = urllib.request.Request(
                 endpoint,
                 data=canonical_json(batch.envelope),

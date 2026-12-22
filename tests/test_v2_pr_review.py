@@ -73,7 +73,7 @@ class WriterReviewTests(unittest.TestCase):
             result = UsageScanner(self.settings, bytes(32), lambda _: 1, v2=True).scan()
         self.assertEqual(len(result.facts), 2)
         self.assertEqual(result.skipped_events, 1)
-        self.assertEqual(result.statuses["antigravity"], "ok")
+        self.assertEqual(result.statuses["antigravity"], "error")
         self.assertEqual(result.incomplete_sources["antigravity"], 1)
 
     def test_long_claude_fields_keep_both_events(self):

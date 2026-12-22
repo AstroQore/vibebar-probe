@@ -251,7 +251,8 @@ class ScannerTests(ProbeFixture):
         connection.close()
 
         result = self.scanner().scan(datetime(2026, 8, 3, 6, 2, tzinfo=timezone.utc))
-        self.assertEqual(result.statuses, {"codex": "ok", "claude": "ok", "antigravity": "ok", "grok": "ok"})
+        self.assertEqual(result.statuses, {"codex": "error", "claude": "ok", "antigravity": "ok", "grok": "ok"})
+        self.assertEqual(result.incomplete_sources["codex"], 1)
         by_tool: dict[str, list[UsageFact]] = {}
         for fact in result.facts:
             by_tool.setdefault(fact.tool, []).append(fact)
@@ -346,7 +347,7 @@ class ScannerTests(ProbeFixture):
         with self.assertLogs("vibebar_probe.scanner", level="WARNING") as captured:
             result = self.scanner().scan(datetime(2026, 8, 3, 6, 2, tzinfo=timezone.utc))
         # A single malformed file is skipped, not promoted to a whole-tool error.
-        self.assertEqual(result.statuses["codex"], "ok")
+        self.assertEqual(result.statuses["codex"], "error")
         codex_facts = [fact for fact in result.facts if fact.tool == "codex"]
         self.assertEqual(len(codex_facts), 1)
         self.assertEqual(codex_facts[0].input_tokens, 50)

@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import sqlite3
 from collections import Counter, defaultdict, deque
 from contextlib import closing
@@ -24,7 +25,7 @@ from .v2.usage import usage_id
 
 logger = logging.getLogger(__name__)
 
-GenerationResolver = Callable[[SourceObservation], int]
+GenerationResolver = Callable[[SourceObservation], int | tuple[SourceObservation, int] | None]
 MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024
 
 
@@ -59,11 +60,19 @@ def _int(value: object) -> int:
     return 0
 
 
+def _iso_datetime(value: str) -> datetime:
+    # Python 3.10 only accepts three or six fractional digits. Normalize to
+    # microseconds before parsing, keeping the original timezone suffix.
+    normalized = re.sub(r"([.,])(\d+)(?=Z|[+-]\d|$)",
+                        lambda match: "." + match[2][:6].ljust(6, "0"), value)
+    return datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+
+
 def _date(value: object, fallback: float) -> str:
     if isinstance(value, str):
         try:
             normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
-            parsed = datetime.fromisoformat(normalized)
+            parsed = _iso_datetime(normalized)
             if parsed.tzinfo is not None:
                 return timestamp(parsed)
         except ValueError:
@@ -98,11 +107,11 @@ def _open_regular(path: Path) -> int | None:
 
 
 def _jsonl(path: Path, *, strict: bool = False, on_bad_line: Callable[[], None] | None = None,
-           on_partial_tail: Callable[[], None] | None = None) -> Iterable[tuple[int, dict[str, Any]]]:
+           on_partial_tail: Callable[[], None] | None = None, report_io: bool = False) -> Iterable[tuple[int, dict[str, Any]]]:
     """Yield only newline-terminated JSON objects with their byte offsets."""
     descriptor = _open_regular(path)
     if descriptor is None:
-        if strict:
+        if strict or report_io:
             raise ParserError("source unreadable")
         return
     try:
@@ -148,34 +157,40 @@ def _jsonl(path: Path, *, strict: bool = False, on_bad_line: Callable[[], None] 
                     raise ParserError("invalid JSONL object")
                 offset = next_offset
     except OSError as error:
-        if strict:
+        if strict or report_io:
             raise ParserError("source unreadable") from error
         return
 
 
-def _regular_files(root: Path, name: str | None = None, suffix: str | None = None) -> list[Path]:
-    if not root.is_dir():
-        return []
-    resolved_root = root.resolve()
-    found: list[Path] = []
+def _regular_files(root: Path, name: str | None = None, suffix: str | None = None,
+                   on_error: Callable[[], None] | None = None) -> list[Path]:
+    def failed(_error):
+        if on_error is not None:
+            on_error()
+
     try:
-        candidates = root.rglob(name or ("*" + suffix if suffix else "*"))
-        for path in candidates:
-            try:
-                if path.is_symlink() or not path.is_file():
-                    continue
-                resolved = path.resolve()
-                if not resolved.is_relative_to(resolved_root):
-                    continue
-                if len(resolved.relative_to(resolved_root).parts) > 32:
-                    continue
-                if suffix and path.suffix != suffix:
-                    continue
-                found.append(path)
-            except OSError:
-                continue
-    except OSError:
+        if not root.is_dir():
+            return []
+        resolved_root = root.resolve()
+    except OSError as exc:
+        failed(exc)
         return []
+    found = []
+    for directory, children, filenames in os.walk(root, onerror=failed, followlinks=False):
+        directory = Path(directory)
+        if len(directory.relative_to(root).parts) >= 31:
+            children.clear()
+        for filename in filenames:
+            if name is not None and filename != name or suffix and not filename.endswith(suffix):
+                continue
+            path = directory / filename
+            try:
+                if path.is_symlink() or not S_ISREG(path.stat().st_mode):
+                    continue
+                if path.resolve().is_relative_to(resolved_root):
+                    found.append(path)
+            except OSError as exc:
+                failed(exc)
     return sorted(set(found))
 
 
@@ -206,9 +221,11 @@ class UsageScanner:
         generation: GenerationResolver,
         *,
         v2: bool = False,
+        rollout_copies=None,
     ) -> None:
         self.config = config
         self.v2 = v2
+        self.rollout_copies = rollout_copies or {}
         self.secret = identifier_secret
         self.generation = generation
         self.home = Path(config.home_directory).resolve()
@@ -233,7 +250,7 @@ class UsageScanner:
                 tool_facts, tool_sources, status = callback(observed)
                 facts.extend(tool_facts)
                 sources.extend(tool_sources)
-                statuses[tool] = status
+                statuses[tool] = "error" if self.incomplete_sources.get(tool) else status
             except sqlite3.OperationalError as error:
                 code = getattr(error, "sqlite_errorcode", 0) or 0
                 # 5 and 6 are SQLITE_BUSY and SQLITE_LOCKED; sqlite3 names them only from Python 3.11.
@@ -244,8 +261,14 @@ class UsageScanner:
                 statuses[tool] = "error"
         return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events, self.truncated_fields, self.inherited_events, self.incomplete_sources, self.omitted_total_only)
 
-    def _registered(self, tool, path):
-        source = _observation(tool, path, self.secret)
+    def _files(self, tool, root, **options):
+        def incomplete():
+            self.incomplete_sources[tool] = self.incomplete_sources.get(tool, 0) + 1
+
+        return _regular_files(root, on_error=incomplete, **options)
+
+    def _registered(self, tool, path, *, complete=True):
+        source = replace(_observation(tool, path, self.secret), complete=complete)
         generation = self.generation(source)
         return generation if self.v2 and isinstance(generation, tuple) else (source, generation)
 
@@ -295,16 +318,21 @@ class UsageScanner:
 
     def _scan_codex(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
         roots = [self.home / ".codex/sessions", self.home / ".codex/archived_sessions"]
-        files = sorted({path for root in roots for path in _regular_files(root, suffix=".jsonl")})
+        files = sorted({path for root in roots for path in self._files("codex", root, suffix=".jsonl")})
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
         fingerprints = defaultdict(set)
         seen_files = set()
         aliases = 0
+        incomplete = 0
         if self.v2:
             # Active before archive when both hold a copy.
             files.sort(key=lambda path: (not path.is_relative_to(roots[0]), str(path)))
             names = Counter(path.name for path in files)
+        def incomplete_tail():
+            nonlocal incomplete
+            incomplete += 1
+
         for path in files:
             source, generation = self._registered("codex", path)
             if not self.v2:
@@ -313,9 +341,10 @@ class UsageScanner:
                 if source.file_identity in seen_files:
                     aliases += 1
                     continue
-                digest = self._rollout_digest(path) if names[path.name] > 1 else None
-                if digest is not None and digest in fingerprints[path.name]:
-                    sources.append(source)
+                known = self.rollout_copies.get(source.source_key)
+                digest = self._rollout_digest(path) if known or names[path.name] > 1 else None
+                if digest is not None and (digest.hex() == known or digest in fingerprints[path.name]):
+                    sources.append(replace(source, duplicate_digest=digest.hex()))
                     continue
             model = "gpt-5"
             running = (0, 0, 0)
@@ -330,7 +359,8 @@ class UsageScanner:
             raw_counts = {}
             current_tier = self.config.codex_service_tier
             try:
-                for offset, obj in _jsonl(path, strict=self.v2):
+                for offset, obj in _jsonl(path, strict=self.v2, report_io=True,
+                                         on_partial_tail=None if self.v2 else incomplete_tail):
                     payload = obj.get("payload")
                     kind = obj.get("type")
                     is_count = kind == "event_msg" and isinstance(payload, dict) and payload.get("type") == "token_count"
@@ -495,6 +525,7 @@ class UsageScanner:
                     )
             except ParserError as error:
                 _skip_source("codex", source, error)
+                incomplete += 1
                 continue
             if self.v2:
                 sources.append(source)
@@ -519,6 +550,7 @@ class UsageScanner:
                         responses.append(fact)
                 file_facts = responses
             facts.extend(file_facts)
+        self.incomplete_sources["codex"] = self.incomplete_sources.get("codex", 0) + incomplete
         return facts, sources, "error" if self.v2 and len(sources) + aliases != len(files) else "ok" if files else "absent"
 
     @staticmethod
@@ -539,9 +571,14 @@ class UsageScanner:
 
     def _scan_claude(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
         roots = [self.home / ".claude/projects", self.home / ".config/claude/projects"]
-        files = sorted({path for root in roots for path in _regular_files(root, suffix=".jsonl")})
+        files = sorted({path for root in roots for path in self._files("claude", root, suffix=".jsonl")})
         sources: list[SourceObservation] = []
+        incomplete = 0
         winners: dict[str, _ClaudeCandidate] = {}
+        def incomplete_tail():
+            nonlocal incomplete
+            incomplete += 1
+
         for path in files:
             source, generation = self._registered("claude", path)
             if not self.v2:
@@ -549,7 +586,8 @@ class UsageScanner:
             mtime = path.stat().st_mtime
             file_candidates: list[tuple[str, _ClaudeCandidate]] = []
             try:
-                for offset, obj in _jsonl(path, strict=self.v2):
+                for offset, obj in _jsonl(path, strict=self.v2, report_io=True,
+                                         on_partial_tail=None if self.v2 else incomplete_tail):
                     message = obj.get("message")
                     if obj.get("type") != "assistant" or not isinstance(message, dict):
                         continue
@@ -612,6 +650,7 @@ class UsageScanner:
                     file_candidates.append((event_key, candidate))
             except ParserError as error:
                 _skip_source("claude", source, error)
+                incomplete += 1
                 continue
             if self.v2:
                 sources.append(source)
@@ -620,6 +659,7 @@ class UsageScanner:
                 existing = winners.get(event_key)
                 if existing is None or self._claude_wins(candidate, existing):
                     winners[event_key] = candidate
+        self.incomplete_sources["claude"] = self.incomplete_sources.get("claude", 0) + incomplete
         return [winners[key].fact for key in sorted(winners)], sources, "error" if self.v2 and len(sources) != len(files) else "ok" if files else "absent"
 
     @staticmethod
@@ -632,18 +672,23 @@ class UsageScanner:
 
     def _scan_grok(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
         root = self.home / ".grok/sessions"
-        candidates = _regular_files(root, name="updates.jsonl")
+        candidates = self._files("grok", root, name="updates.jsonl")
         if self.v2:
             return self._scan_grok_turns(candidates, observed)
         updates_parents = {path.parent for path in candidates}
         candidates += [
             path
-            for path in _regular_files(root, name="events.jsonl")
+            for path in self._files("grok", root, name="events.jsonl")
             if path.parent not in updates_parents
         ]
         files = sorted(set(candidates))
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
+        incomplete = 0
+        def incomplete_tail():
+            nonlocal incomplete
+            incomplete += 1
+
         for path in files:
             source, generation = self._registered("grok", path)
             sources.append(source)
@@ -652,7 +697,7 @@ class UsageScanner:
             try:
                 fallback_model = self._grok_session_model(path.parent) or "grok-build"
                 timeline = self._grok_timeline(path.parent)
-                for offset, obj in _jsonl(path):
+                for offset, obj in _jsonl(path, report_io=True, on_partial_tail=incomplete_tail):
                     params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
                     meta = obj.get("_meta") if isinstance(obj.get("_meta"), dict) else params.get("_meta")
                     if not isinstance(meta, dict) or "totalTokens" not in meta:
@@ -668,6 +713,7 @@ class UsageScanner:
                     snapshots.append((epoch, offset, total, model))
             except ParserError as error:
                 _skip_source("grok", source, error)
+                incomplete += 1
                 continue
             previous: int | None = None
             for epoch, offset, total, model in sorted(snapshots):
@@ -688,6 +734,7 @@ class UsageScanner:
                         accounting="total_only_estimate",
                     )
                 )
+        self.incomplete_sources["grok"] = self.incomplete_sources.get("grok", 0) + incomplete
         return facts, sources, "ok" if files else "absent"
 
     @staticmethod
@@ -701,7 +748,7 @@ class UsageScanner:
             if not isinstance(value, dict):
                 return None, False
             created = value.get("created_at")
-            date = datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp() if isinstance(created, str) else None
+            date = _iso_datetime(created).timestamp() if isinstance(created, str) else None
             parent = value.get("parent_session_id")
             return date, isinstance(parent, str) and bool(parent.strip())
         except (OSError, ValueError, OverflowError, RecursionError):
@@ -764,7 +811,7 @@ class UsageScanner:
                 if fact.event_key not in seen:
                     seen.add(fact.event_key)
                     facts.append(fact)
-        self.incomplete_sources["grok"] = incomplete
+        self.incomplete_sources["grok"] = self.incomplete_sources.get("grok", 0) + incomplete
         status = "unsupported" if not facts and self.omitted_total_only else "ok" if sources else "error" if files else "absent"
         return facts, sources, status
 
@@ -790,7 +837,7 @@ class UsageScanner:
             epoch = None
         if epoch is None:
             if isinstance(raw_date, str):
-                epoch = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).timestamp()
+                epoch = _iso_datetime(raw_date).timestamp()
             elif isinstance(raw_date, (int, float)):
                 epoch = float(raw_date) / (1000 if raw_date > 100_000_000_000 else 1)
             else:
@@ -838,7 +885,7 @@ class UsageScanner:
                 if isinstance(raw_date, (int, float)):
                     epoch = float(raw_date) / (1000 if float(raw_date) > 10_000_000_000 else 1)
                 elif isinstance(raw_date, str):
-                    epoch = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).timestamp()
+                    epoch = _iso_datetime(raw_date).timestamp()
                 else:
                     continue
                 changes.append((epoch, model))
@@ -887,21 +934,20 @@ class UsageScanner:
             self.home / ".gemini/antigravity-cli/conversations",
             self.home / ".gemini/antigravity-ide/conversations",
         ]
-        files = sorted({path for root in roots for path in _regular_files(root, suffix=".db")})
-        pb_exists = any(_regular_files(root, suffix=".pb") for root in roots)
+        files = sorted({path for root in roots for path in self._files("antigravity", root, suffix=".db")})
+        pb_exists = any(self._files("antigravity", root, suffix=".pb") for root in roots)
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
         incomplete = 0
         for path in files:
             try:
-                source, generation = self._registered("antigravity", path)
                 rows, base, step_dates = self._antigravity_rows(path)
             except (OSError, sqlite3.Error) as error:
                 incomplete += 1
                 logger.warning("skipping unreadable AntiGravity database (%s)", type(error).__name__)
                 continue
             complete = True
-            turns = {}
+            decoded_rows = []
             for row_index, blob in rows:
                 decoded = _decode_antigravity_turn(blob, base=base, step_dates=step_dates) if isinstance(blob, bytes) else None
                 if decoded is None:
@@ -910,6 +956,17 @@ class UsageScanner:
                     continue
                 if not any((decoded["input"], decoded["output"], decoded["cache"])):
                     continue
+                decoded_rows.append((row_index, decoded))
+            try:
+                source, generation = self._registered("antigravity", path, complete=complete)
+            except OSError:
+                incomplete += 1
+                continue
+            if generation is None:
+                incomplete += 1
+                continue
+            turns = {}
+            for row_index, decoded in decoded_rows:
                 native = decoded["request_id"] or row_index
                 try:
                     fact = UsageFact(
@@ -932,7 +989,7 @@ class UsageScanner:
             facts.extend(turns.values())
             sources.append(replace(source, complete=complete))
             incomplete += not complete
-        self.incomplete_sources["antigravity"] = incomplete
+        self.incomplete_sources["antigravity"] = self.incomplete_sources.get("antigravity", 0) + incomplete
         status = "ok" if sources else "error" if files else "unsupported" if pb_exists else "absent"
         return facts, sources, status
 
@@ -956,7 +1013,7 @@ class UsageScanner:
                     if not isinstance(blob, bytes):
                         continue
                     key = _message(blob, 12), _message(_message(blob, 9), 7)
-                    date = _protobuf_timestamp(_message(blob, 1))
+                    date = _protobuf_timestamp(_message(blob, 1), positive=True)
                     if not all(key) or date is None:
                         continue
                     if key in dates and dates[key] != date:

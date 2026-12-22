@@ -65,6 +65,14 @@ sudo /usr/local/sbin/vibebar-probe-update \
 保留。迁移只会删除可识别的旧 Python `ExecStart`/`PYTHONPATH` 覆盖，并保留其他
 systemd 设置；遇到不完整或未知覆盖时会拒绝迁移并回滚，交由管理员检查。
 
+### v1 原地升级行为
+
+升级后，仍在运行 v1 的探针可能补报此前整个扫描失败时遗漏的用量。超长模型名和
+服务档位会截断到 128 和 64 字符；AntiGravity 跳过非二进制行，并保留可读数据库的
+用量。不完整的替换数据库不会推进来源代数。部分扫描使用兼容的 `error` 状态，
+受影响文件数见 `incomplete_sources`。新增或更正的用量走新批次序号，已有 outbox
+密文保持原样。
+
 ## 本地测试
 
 ```sh

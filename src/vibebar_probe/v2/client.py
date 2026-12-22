@@ -194,6 +194,7 @@ def legacy_file_check(state_path, hour, snapshot):
     observed = {source.file_identity: source.size for source in snapshot.sources if source.complete}
     report = {"checked_files": 0, "missing_files": 0, "short_files": 0,
               "unknown_source_events": 0, "grok_total_only": 0, "other_total_only": 0,
+              "v2_incomplete_sources": snapshot.incomplete_sources,
               "v2_skipped_events": snapshot.skipped_events,
               "v2_inherited_history": snapshot.inherited_events,
               "v2_truncated_fields": snapshot.truncated_fields, "ledger_unreadable": False, "ledger_absent": False}
@@ -299,23 +300,25 @@ def set_manual_hour(local, state_path, hour, *, accept_gap=False, announce=print
         local.set("migration_plan", {"hour": hour, "mode": "manual"})
         local.set("migration_usage_floor", None)
         local.set("device_pending_rejected", False)
+        local.set("migration_marker_sent", False)
         local.set("device_pending_sent", False)
         local.set("legacy_retired", not keep_legacy)
         local.set("status", "migration_pending")
     return status(local)
 
 
-def rejoin_floor(local, hour):
+def rejoin_floor(local, hour=""):
     last = local.get("last_usage_hour")
     pending = local.db.execute("SELECT plaintext FROM pending WHERE collection='usage'").fetchone()
+    hours = []
     if pending and local.get("usage_pending_uncertain", True):
-        hours = [payload["hour"] for _, payload in wire.parse(pending[0]) if payload is not None]
-        if hours:
-            return max(hour, min(hours))
-    if last is None:
-        return hour
-    changed = (identifier.split("/")[2] + ":00:00Z" for identifier, _, _ in local.changed_usage())
-    return max(hour, min(last, min(changed, default=last)))
+        hours.extend(payload["hour"] for _, payload in wire.parse(pending[0]) if payload is not None)
+    if last is not None or hours:
+        if last is not None:
+            hours.append(last)
+        hours.extend(identifier.split("/")[2] + ":00:00Z" for identifier, _, _ in local.changed_usage())
+        return max(hour, min(hours))
+    return hour
 
 
 def refresh_unsent_hour(local):
@@ -331,6 +334,7 @@ def refresh_unsent_hour(local):
         local.set("migration_plan", plan | {"hour": future_hour(clock())})
         local.set("device_pending_sent", False)
         local.set("device_pending_rejected", False)
+        local.set("migration_marker_sent", False)
 
 
 def join(local, invitation, name, config_path, announce=print, pause=time.sleep, home_directory=None, discard_revoked=False, legacy_available=lambda: None):
@@ -374,6 +378,16 @@ def join(local, invitation, name, config_path, announce=print, pause=time.sleep,
             keep = set()
             same_workspace = previous.get("workspace") == invite["workspace"]
             prior = previous.get("settings", {}).get("prior")
+            if same_workspace and not prior:
+                keep.add("migration_usage_floor")
+                if previous.get("scanner_secret") or previous.get("record_secret"):
+                    identity["scanner_secret"] = previous.get("scanner_secret") or previous["record_secret"]
+                if local.get("status") == "revoked":
+                    floor = max(local.get("migration_usage_floor") or "", rejoin_floor(local))
+                    local.set("migration_usage_floor", floor)
+                    local.keep_previous_owner_events(floor)
+            else:
+                local.db.execute("DELETE FROM previous_owner_events")
             if same_workspace and prior:
                 identity["settings"]["prior"] = prior
                 keep.update(("migration_plan", "migration_locked", "legacy_retired", "migration_usage_floor",
@@ -388,7 +402,7 @@ def join(local, invitation, name, config_path, announce=print, pause=time.sleep,
                     ):
                         local.set("migration_locked", True)
             if local.get("status") == "revoked":
-                for table in ("sources", "locations", "event_sources", "events", "dirty", "desired", "published", "pending"):
+                for table in ("sources", "locations", "rollout_copies", "event_sources", "events", "dirty", "desired", "published", "pending", "accepted_usage"):
                     local.db.execute(f"DELETE FROM {table}")
             if keep:
                 local.db.execute(
@@ -563,6 +577,7 @@ class Writer:
         self.stopping = lambda: False
         try:
             self.signing = private(self.identity["signing"])
+            self.scan_secret = wire.unb64(self.identity.get("scanner_secret", self.identity["record_secret"]), 32)
             self.secret = wire.unb64(self.identity["record_secret"], 32)
             wire.unb64(self.identity["token"], 32)
         except (TypeError, ValueError, KeyError) as exc:
@@ -681,8 +696,10 @@ class Writer:
                 checksum = wire.sha(wire.canonical(payload)) if payload is not None else None
                 self.local.db.execute("INSERT OR REPLACE INTO published VALUES (?, ?, ?, ?, ?)",
                                       (collection, key, part, identifier, checksum))
-                if collection == "usage" and payload is None:
-                    self.local.db.execute("DELETE FROM desired WHERE id = ? AND body IS NULL", (identifier,))
+                if collection == "usage":
+                    self.local.remember_usage_receipt(identifier, payload)
+                    if payload is None:
+                        self.local.db.execute("DELETE FROM desired WHERE id = ? AND body IS NULL", (identifier,))
             self.local.set("head:" + collection, head)
             self.local.set("last_commit", timestamp())
             if collection == "device":
@@ -730,10 +747,11 @@ class Writer:
     def scan(self, config, *, allow_heartbeat=True, stopping=None):
         stopping = stopping or self.stopping
         plan = self.local.source_plan()
+        copies = dict(self.local.db.execute("SELECT source, digest FROM rollout_copies"))
         task = Future()
         def collect():
             try:
-                result = UsageScanner(config, self.secret, plan.register, v2=True).scan()
+                result = UsageScanner(config, getattr(self, "scan_secret", self.secret), plan.register, v2=True, rollout_copies=copies).scan()
                 task.set_result((result, plan))
             except BaseException as exc:
                 task.set_exception(exc)
@@ -752,7 +770,12 @@ class Writer:
                 if task.done():
                     raise
                 if allow_heartbeat and (self.local.get("heartbeat") or time.monotonic() - started >= 10):
-                    self.service_heartbeat(sources)
+                    try:
+                        self.service_heartbeat(sources)
+                    except (RelayError, wire.Rejected) as exc:
+                        if not _relay_offline(exc):
+                            raise
+                        allow_heartbeat = False
         raise wire.Rejected("stopping")
 
     def retry_usage(self):
@@ -772,19 +795,25 @@ class Writer:
         relay_error = None
         try:
             self.sync()
-        except wire.Rejected as exc:
-            if exc.code != "relay_unreachable":
+        except (RelayError, wire.Rejected) as exc:
+            if not _relay_offline(exc):
                 raise
             relay_error = exc
         if self.stopping():
             raise wire.Rejected("stopping")
         device_ready = True
         if relay_error is None and (config.prior or self.local.get("heartbeat")):
-            device_ready = self.service_heartbeat(
-                self.local.get("sources", {}), force=bool(plan and not self.local.get("migration_published"))
-            )
+            try:
+                device_ready = self.service_heartbeat(
+                    self.local.get("sources", {}), force=bool(plan and not self.local.get("migration_published"))
+                )
+            except (RelayError, wire.Rejected) as exc:
+                if not _relay_offline(exc):
+                    raise
+                relay_error = exc
         if config.prior:
-            if relay_error:
+            if relay_error and (not plan or not self.local.get("migration_published")
+                                or clock() < hour_start(plan["hour"])):
                 raise relay_error
             if not plan:
                 return "migration_needs_hour"
@@ -797,7 +826,7 @@ class Writer:
 
         result, sources_plan = self.scan(config, allow_heartbeat=relay_error is None)
         floor = max((plan or {}).get("hour", ""), self.local.get("migration_usage_floor") or "")
-        cutoff = floor or utc_hour(int(clock()) - 400 * 86400)
+        cutoff = max(floor, utc_hour(int(clock()) - 400 * 86400))
         skipped = result.skipped_events + self.local.ingest(
             result.facts, cutoff, plan=sources_plan, sources=result.sources)
         sources = {HARNESSES[tool]: value for tool, value in result.statuses.items()}
@@ -827,6 +856,11 @@ class Writer:
                 return "commit_deferred"
             device_ready = self.service_heartbeat(sources) and device_ready
         return "commit_deferred"
+
+
+def _relay_offline(error):
+    return (error.status >= 500 if isinstance(error, RelayError)
+            else error.code == "relay_unreachable")
 
 
 def usage_batch(changed):

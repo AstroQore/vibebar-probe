@@ -103,6 +103,7 @@ class SourceObservation:
     file_identity: str
     size: int
     complete: bool = True
+    duplicate_digest: str | None = None
 
 
 @dataclass(frozen=True)

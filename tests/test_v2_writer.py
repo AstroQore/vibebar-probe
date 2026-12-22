@@ -120,7 +120,7 @@ class RelayIntegrationTests(unittest.TestCase):
             self.addCleanup(legacy_relay.server_close)
             self.addCleanup(legacy_relay.shutdown)
 
-            def profile(name, *, enrolled):
+            def profile(name, *, enrolled, native=False):
                 directory = root / name
                 directory.mkdir()
                 state = directory / "probe.sqlite3"
@@ -129,6 +129,8 @@ class RelayIntegrationTests(unittest.TestCase):
                 home = directory / "home/example"
                 prior = str(uuid4())
                 settings = {"schema": 1, "device_id": prior, "home_directory": str(home)}
+                if native:
+                    settings.pop("device_id")
                 if enrolled:
                     with closing(ProbeState(str(state))) as legacy:
                         self.assertEqual(legacy.status()["outbox_pending"], 0)
@@ -363,3 +365,19 @@ class RelayIntegrationTests(unittest.TestCase):
                 current = full.readers["usage", source.id]
                 reference_records.verify_state(current.visible_head, current.visible, full.pin)
                 self.assertEqual(read("device", source)[0]["replaces"], {"via": manual.prior, "hour": hour})
+
+
+                native = profile("native", enrolled=False, native=True)
+                native_path = native.home / ".codex/sessions/anonymous.jsonl"
+                native_path.parent.mkdir(parents=True)
+                native_path.write_text(json.dumps({"type": "event_msg",
+                    "timestamp": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                    "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 12}}}}) + "\n")
+                original = pair(native)
+                self.assertEqual(command(native, "run-once")[0][-1]["state"], "current")
+                self.assertEqual(read("usage", original)[0]["events"][0]["in"], 12)
+                scenario.revoke(full, original)
+                self.assertEqual(command(native, "run-once")[0][-1]["state"], "revoked")
+                replacement = pair(native)
+                self.assertEqual(command(native, "run-once")[0][-1]["state"], "current")
+                self.assertEqual(read("usage", replacement), [])

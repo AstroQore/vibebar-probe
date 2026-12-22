@@ -148,8 +148,10 @@ tokens as a fallback when output is zero. A damaged database does not prevent
 reading its siblings. A partial replacement keeps the previous generation.
 
 `incomplete_sources` counts affected Grok files and AntiGravity databases
-per harness. When readable siblings remain, the harness can report `ok`
-alongside this count. Codex deduplicates copied plain rollouts across live and
+per harness in both protocols. A partially read source reports the wire-compatible
+`error` status and retains valid sibling facts. It does not count as complete
+for legacy retirement. Manual handoff reports include the incomplete-source
+counts and verify required files individually against complete observations. Codex deduplicates copied plain rollouts across live and
 archived directories. Compressed `.jsonl.zst` rollouts and guardian copies
 are outside this reader. Claude keeps the final update for a response within
 a transcript. The Grok, Codex, and Claude changes apply only to v2.
@@ -164,6 +166,14 @@ workspace and producer, replacing the previously imported values. The
 daemon creates at most one new v1 batch per scan cycle. Each batch is capped
 at 1,000,000 JSON bytes, and the transport sends ready batches in sequence.
 Backoff on the oldest pending batch can delay the backfill.
+
+After the marker is accepted, the writer keeps ingesting during Relay
+outages and retains the later of the handoff floor and the rolling 400-day
+floor. A same-workspace native rejoin preserves its replay floor and excludes
+unchanged anonymous events whose receipt was verified. Unconfirmed receipts
+remain ambiguous. A durable active-v1 marker in the legacy ledger lets v1
+continue during v2 database failures without restarting a known retired
+producer.
 
 The device time zone uses the service's
 `TZ` setting, defaulting to UTC.

@@ -79,6 +79,16 @@ migration removes only the recognized legacy Python `ExecStart`/`PYTHONPATH`
 override and preserves unrelated systemd settings; an unfamiliar partial
 override is rejected and rolled back for manual review.
 
+### v1 in-place upgrade behavior
+
+An existing v1 installation can report additional readable usage after
+upgrading. Long model names and service tiers are truncated to 128 and 64
+characters. AntiGravity skips non-binary rows and keeps usage from readable
+databases. An incomplete replacement database cannot advance its source
+generation. Partial scans send the compatible `error` status and expose
+the affected file counts in `incomplete_sources`. New or corrected facts
+use new batch sequences; already sealed outbox entries retain their bytes.
+
 ## Local test
 
 ```sh

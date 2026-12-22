@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 from .canonical import timestamp
@@ -351,6 +352,35 @@ def _legacy_status(args, *, include_outbox=True):
 LEGACY_PERMANENT_ERRORS = {"http_401", "http_403", "http_404", "http_409", "http_410"}
 
 
+def _legacy_continuation(state_path, value=None):
+    """The v1 ledger owns a fallback decision independent of the v2 database."""
+    path = Path(state_path)
+    if not path.is_file():
+        return None
+    uri = path.absolute().as_uri() + ("?mode=ro" if value is None else "?mode=rw")
+    with closing(sqlite3.connect(uri, uri=True)) as db, db:
+        if value is not None:
+            db.execute("INSERT OR REPLACE INTO metadata VALUES ('v2_legacy_continuation', ?)", (value,))
+            return value
+        row = db.execute("SELECT value FROM metadata WHERE key='v2_legacy_continuation'").fetchone()
+        return row[0] if row else None
+
+
+def _legacy_active_on_v2_failure(state_path, path):
+    decision = _legacy_continuation(state_path)
+    if decision is not None:
+        return decision == "active"
+    # Provisional builds may not have written the independent decision yet.
+    # A write-open or schema failure does not always prevent a read-only peek.
+    try:
+        with v2.sqlite_read(path) as local:
+            identity = local.get("identity") or {}
+            return bool(local.get("joined") and identity.get("settings", {}).get("prior")
+                        and local.get("migration_plan") and not local.get("legacy_retired"))
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+
+
 def _legacy_available(args):
     """Check v1 once at join. A transient network failure leaves v1 active."""
     try:
@@ -360,6 +390,7 @@ def _legacy_available(args):
             oldest = reader.db.execute("""SELECT last_error FROM outbox
                 WHERE delivered_at IS NULL ORDER BY sequence LIMIT 1""").fetchone()
         if oldest and oldest[0] in LEGACY_PERMANENT_ERRORS:
+            _legacy_continuation(args.state, "retired")
             return False
         config = load_config(args.config)
         identity = load_identity(args.identity)
@@ -368,10 +399,13 @@ def _legacy_available(args):
             if oldest is None:
                 state.enqueue(config=config, identity=identity, source_statuses={},
                               last_scan_at=timestamp(), force_heartbeat=True)
-            RelayClient(config, timeout_seconds=5).upload_ready(state, limit=1)
+            RelayClient(config, timeout_seconds=5).upload_ready(state, limit=1, force_retry=True)
             oldest = state.connection.execute("""SELECT last_error FROM outbox
                 WHERE delivered_at IS NULL ORDER BY sequence LIMIT 1""").fetchone()
-            return not (oldest and oldest[0] in LEGACY_PERMANENT_ERRORS)
+            available = not (oldest and oldest[0] in LEGACY_PERMANENT_ERRORS)
+            with state.connection:
+                state._set_metadata("v2_legacy_continuation", "active" if available else "retired")
+            return available
         finally:
             state.close()
     except sqlite3.Error as exc:
@@ -406,7 +440,7 @@ class LegacyDrain:
 
     def confirm(self, plan, eligible, *, deadline=None):
         current = time.monotonic() if eligible or deadline is not None else None
-        if self.plan != plan:
+        if self.plan != plan or (self.not_before is None and deadline is not None):
             self.plan = plan
             self.not_before = current + max(0, deadline - v2.clock()) if deadline is not None else None
             self.first = None
@@ -423,29 +457,33 @@ class LegacyDrain:
         return self.rounds >= 3 and current - self.first >= 600
 
 
-def _continue_legacy(local, run_legacy, drain):
+def _continue_legacy(local, run_legacy, drain, mark_retired=lambda: None):
     identity = local.get("identity") or {}
     plan = local.get("migration_plan")
     if not identity.get("settings", {}).get("prior") or not plan or local.get("legacy_retired"):
         return
+    grace = identity["settings"].get("migration_grace_seconds", v2.DEFAULT_GRACE_SECONDS)
+    deadline = v2.hour_start(plan["hour"]) + grace
     try:
         legacy = run_legacy()
         backlog = {"v1_outbox_pending": legacy["state"]["outbox_pending"],
                    "v1_unbatched_operations": legacy["state"]["unbatched_operations"],
                    "v1_error": legacy.get("last_upload_error")}
     except wire.Rejected as exc:
-        drain.confirm(plan, False)
+        drain.confirm(plan, False, deadline=deadline)
         backlog = dict(local.get("legacy_backlog", {}), v1_error=exc.code, v1_retire_candidate_at=None)
         with local.db:
             local.set("legacy_backlog", backlog)
         return
     stuck = backlog["v1_error"] in LEGACY_PERMANENT_ERRORS
     backlog["v1_stuck"] = stuck
-    grace = identity["settings"].get("migration_grace_seconds", v2.DEFAULT_GRACE_SECONDS)
-    elapsed = local.get("migration_published") and v2.clock() >= v2.hour_start(plan["hour"]) + grace
-    drained = (not backlog["v1_outbox_pending"] and not backlog["v1_unbatched_operations"]
-               and not any(value in ("error", "locked") for value in legacy["sources"].values()))
-    retired = drain.confirm(plan, elapsed and (drained or stuck), deadline=v2.hour_start(plan["hour"]) + grace)
+    elapsed = local.get("migration_published") and v2.clock() >= deadline
+    complete = (not any(legacy.get("incomplete_sources", {}).values())
+                and not any(value in ("error", "locked") for value in legacy["sources"].values()))
+    drained = not backlog["v1_outbox_pending"] and not backlog["v1_unbatched_operations"]
+    retired = drain.confirm(plan, elapsed and complete and (drained or stuck), deadline=deadline)
+    if retired:
+        mark_retired()
     backlog["v1_retire_candidate_at"] = drain.first_wall
     with local.db:
         local.set("legacy_backlog", backlog)
@@ -495,51 +533,59 @@ def _run(args, path):
                     return dict(legacy, protocol_version=1)
 
                 using_v2 = False
-                if path.exists() or path.is_symlink():
-                    with Local(path) as local:
-                        if local.get("joined"):
-                            using_v2 = True
-                            identity = local.get("identity") or {}
-                            interval = identity.get("settings", {}).get("scan_interval_seconds", 60)
-                            summary = v2.status(local)
-                            legacy_active = bool(identity.get("settings", {}).get("prior")
-                                                 and local.get("migration_plan") and not local.get("legacy_retired"))
-                            try:
-                                v2.run_cycle(local, stopping=lambda: not running)
-                                summary = v2.status(local)
-                            except Exception as error:
-                                summary = dict(summary, state=v2.sqlite_status(error)
-                                               if isinstance(error, sqlite3.Error) else "state_error")
-                                v2_failed = True
-                            else:
-                                v2_failed = False
-                            finally:
-                                if running:
-                                    attempted = False
-                                    def attempt_legacy():
-                                        nonlocal attempted
-                                        attempted = True
-                                        return legacy_cycle()
-                                    try:
-                                        _continue_legacy(local, attempt_legacy, drain)
-                                    except (sqlite3.Error, OSError):
-                                        if legacy_active and not attempted:
-                                            legacy_cycle()
-                                        raise
-                                    interval = min(interval, identity.get("settings", {}).get("scan_interval_seconds", 60))
-                            if not v2_failed:
-                                summary = v2.status(local)
-                            elif running:
+                attempted = False
+                legacy_active = False
+                def attempt_legacy():
+                    nonlocal attempted
+                    attempted = True
+                    return legacy_cycle()
+
+                try:
+                    if path.exists() or path.is_symlink():
+                        with Local(path) as local:
+                            if local.get("legacy_retired"):
                                 try:
-                                    summary.update(local.get("legacy_backlog", {}))
+                                    if _legacy_continuation(args.state) == "active":
+                                        _legacy_continuation(args.state, "retired")
                                 except (sqlite3.Error, OSError):
                                     pass
-                        elif local.get("legacy_retired"):
-                            using_v2 = True
-                            summary = v2.status(local)
+                            if local.get("joined"):
+                                using_v2 = True
+                                identity = local.get("identity") or {}
+                                interval = identity.get("settings", {}).get("scan_interval_seconds", 60)
+                                summary = v2.status(local)
+                                legacy_active = bool(identity.get("settings", {}).get("prior")
+                                                     and local.get("migration_plan") and not local.get("legacy_retired"))
+                                durable = _legacy_continuation(args.state) if legacy_active else None
+                                if durable == "retired":
+                                    with local.db:
+                                        local.set("legacy_retired", True)
+                                    legacy_active = False
+                                elif legacy_active and durable != "active":
+                                    _legacy_continuation(args.state, "active")
+                                try:
+                                    v2.run_cycle(local, stopping=lambda: not running)
+                                finally:
+                                    if running and legacy_active:
+                                        _continue_legacy(local, attempt_legacy, drain,
+                                                         lambda: _legacy_continuation(args.state, "retired"))
+                                        summary.update(local.get("legacy_backlog", {}))
+                                        interval = min(interval, identity.get("settings", {}).get("scan_interval_seconds", 60))
+                                summary = v2.status(local)
+                            elif local.get("legacy_retired"):
+                                using_v2 = True
+                                summary = v2.status(local)
+                except (sqlite3.Error, OSError, ValueError, KeyError):
+                    # The v1 marker can be read even if v2 cannot be opened.
+                    # Unknown eligibility cannot safely resurrect a retired stream.
+                    if running and not attempted and (legacy_active or _legacy_active_on_v2_failure(args.state, path)):
+                        legacy = attempt_legacy()
+                        summary = dict(legacy, v1_outbox_pending=legacy["state"]["outbox_pending"],
+                                       v1_unbatched_operations=legacy["state"]["unbatched_operations"])
+                    raise
                 if not using_v2 and Path(args.config).exists():
                     summary["protocol_version"] = 1
-                    summary = legacy_cycle()
+                    summary = attempt_legacy()
         except wire.Rejected as error:
             if error.code == "identity_in_use" and Path(args.config).exists():
                 pairing = v2.read_status(args.state) if path.exists() else None

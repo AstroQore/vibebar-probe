@@ -83,13 +83,18 @@ class ParserParityTests(unittest.TestCase):
                 self.assertEqual(first.incomplete_sources["antigravity"], 0)
                 bad.write_bytes(b"damage")
                 second = self.scan(local=local)
-                self.assertEqual(second.statuses["antigravity"], "ok")
+                self.assertEqual(second.statuses["antigravity"], "error")
                 self.assertEqual(second.incomplete_sources["antigravity"], 1)
                 self.assertEqual(local.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 3)
                 legacy = self.scan(v2=False)
-                self.assertEqual(legacy.statuses["antigravity"], "ok")
+                self.assertEqual(legacy.statuses["antigravity"], "error")
                 self.assertEqual(legacy.incomplete_sources["antigravity"], 1)
                 self.assertEqual(sorted(fact.cache_read_tokens for fact in legacy.facts), [5, 9])
+                with db:
+                    db.execute("UPDATE steps SET metadata = ?", (
+                        f(1, f(1, 0)) + f(12, "step") + f(9, f(7, "message")),))
+                self.assertTrue(all(fact.occurred_at == "2030-01-01T12:00:02Z"
+                                    for fact in self.scan().facts))
 
     @staticmethod
     def grok_row(at, name, count=12):
@@ -115,7 +120,7 @@ class ParserParityTests(unittest.TestCase):
             result = self.scan()
         self.assertEqual([fact.input_tokens for fact in result.facts], [12, 12, 12])
         self.assertTrue(all(fact.portable_id is None for fact in result.facts))
-        self.assertEqual(result.statuses["grok"], "ok")
+        self.assertEqual(result.statuses["grok"], "error")
         self.assertEqual(result.skipped_events, 2)
         self.assertEqual(result.inherited_events, 1)
         self.assertEqual(result.omitted_total_only, 1)
@@ -136,7 +141,7 @@ class ParserParityTests(unittest.TestCase):
             with patch("vibebar_probe.scanner._open_regular", side_effect=lambda path:
                        None if path == first.resolve() else _open_regular(path)):
                 result = self.scan(local=local)
-            self.assertEqual(result.statuses["grok"], "ok")
+            self.assertEqual(result.statuses["grok"], "error")
             self.assertEqual(result.incomplete_sources["grok"], 1)
             self.assertEqual(local.db.execute("SELECT count(*) FROM events").fetchone()[0], 3)
 

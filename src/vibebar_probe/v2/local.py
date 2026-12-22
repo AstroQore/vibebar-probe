@@ -1,5 +1,6 @@
 """Private and transactional storage for one writer identity."""
 
+from collections import Counter
 import fcntl
 import os
 import sqlite3
@@ -50,6 +51,7 @@ class Local:
                 generation INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS source_identity ON sources(identity);
+            CREATE TABLE IF NOT EXISTS rollout_copies (source TEXT PRIMARY KEY, digest TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS locations (path_key TEXT PRIMARY KEY, source TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS event_sources (
                 event_key TEXT PRIMARY KEY, source TEXT NOT NULL, generation INTEGER NOT NULL
@@ -73,6 +75,13 @@ class Local:
                 id TEXT NOT NULL, payload_hash BLOB, PRIMARY KEY(collection, key)
             );
             CREATE UNIQUE INDEX IF NOT EXISTS published_ids ON published(collection, id);
+            CREATE TABLE IF NOT EXISTS accepted_usage (
+                id TEXT PRIMARY KEY, body BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS previous_owner_events (
+                harness TEXT NOT NULL, hour TEXT NOT NULL, hash BLOB NOT NULL,
+                count INTEGER NOT NULL, PRIMARY KEY(harness, hour, hash)
+            );
             CREATE TABLE IF NOT EXISTS pending (
                 collection TEXT PRIMARY KEY, raw BLOB NOT NULL, plaintext BLOB NOT NULL
             );
@@ -98,6 +107,49 @@ class Local:
             dict(self.db.execute("SELECT path_key, source FROM locations")),
         )
 
+    def remember_usage_receipt(self, identifier, payload):
+        if payload is None:
+            self.db.execute("DELETE FROM accepted_usage WHERE id = ?", (identifier,))
+            return
+        compact = {key: payload[key] for key in ("harness", "hour")}
+        compact["anonymous"] = dict(Counter(wire.b64(wire.sha(wire.canonical(value)))
+                                           for value in payload["events"] if value["id"] is None))
+        self.db.execute("INSERT OR REPLACE INTO accepted_usage VALUES (?, ?)", (identifier, wire.canonical(compact)))
+
+    def keep_previous_owner_events(self, floor):
+        rows = self.db.execute("""
+            SELECT accepted_usage.body, desired.body FROM published
+            LEFT JOIN desired ON desired.id = published.id AND desired.payload_hash = published.payload_hash
+            LEFT JOIN accepted_usage ON accepted_usage.id = published.id
+            WHERE published.collection = 'usage' AND published.payload_hash IS NOT NULL
+        """)
+        for receipt, desired in rows:
+            if receipt is None and desired is None:
+                continue
+            payload = wire.parse(receipt if receipt is not None else desired)
+            if payload["hour"] < floor:
+                continue
+            if receipt is not None:
+                counts = {wire.unb64(key, 32): count for key, count in payload["anonymous"].items()}
+            else:
+                counts = Counter(wire.sha(wire.canonical(value)) for value in payload["events"] if value["id"] is None)
+            self.db.executemany("""
+                INSERT INTO previous_owner_events VALUES (?, ?, ?, ?)
+                ON CONFLICT(harness, hour, hash) DO UPDATE SET count = count + excluded.count
+            """, [(payload["harness"], payload["hour"], digest, count) for digest, count in counts.items()])
+
+    def without_previous_owner_events(self, harness, hour, rows):
+        previous = dict(self.db.execute(
+            "SELECT hash, count FROM previous_owner_events WHERE harness = ? AND hour = ?", (harness, hour)
+        ))
+        for row in rows:
+            if previous:
+                digest = wire.sha(row[2])
+                if previous.get(digest, 0):
+                    previous[digest] -= 1
+                    continue
+            yield row
+
     def apply_sources(self, plan, sources):
         rejected = set()
         for source in sources:
@@ -112,6 +164,10 @@ class Local:
                             (key, source.file_identity, source.size, generation))
             self.db.execute("DELETE FROM locations WHERE source = ? AND path_key != ?", (key, path_key))
             self.db.execute("INSERT OR REPLACE INTO locations VALUES (?, ?)", (path_key, key))
+            if source.duplicate_digest:
+                self.db.execute("INSERT OR REPLACE INTO rollout_copies VALUES (?, ?)", (key, source.duplicate_digest))
+            elif source.complete:
+                self.db.execute("DELETE FROM rollout_copies WHERE source = ?", (key,))
         return rejected
 
     def drop_source(self, source, keep):
@@ -134,6 +190,7 @@ class Local:
             self.db.execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT harness, hour FROM events WHERE hour < ?",
                             (cutoff,))
             self.db.execute("DELETE FROM events WHERE hour < ?", (cutoff,))
+            self.db.execute("DELETE FROM previous_owner_events WHERE hour < ?", (cutoff,))
             self.db.execute("DELETE FROM event_sources WHERE event_key NOT IN (SELECT key FROM events)")
             for fact in facts:
                 if fact.source_key in rejected:
@@ -148,10 +205,10 @@ class Local:
                 except (ValueError, OverflowError, OSError):
                     skipped += 1
                     continue
-                if fact.source_key in reconcile:
-                    reconcile[fact.source_key].add(fact.event_key)
                 if hour < cutoff:
                     continue
+                if fact.source_key in reconcile:
+                    reconcile[fact.source_key].add(fact.event_key)
                 harness = HARNESSES[fact.tool]
                 row = (harness, hour, fact.parser_version, body)
                 self.db.execute("INSERT OR REPLACE INTO event_sources VALUES (?, ?, ?)",
@@ -176,7 +233,7 @@ class Local:
                     "SELECT key, parser, body FROM events WHERE harness = ? AND hour = ? ORDER BY key",
                     (harness, hour),
                 )
-                for identifier, payload in hour_records(harness, hour, rows):
+                for identifier, payload in hour_records(harness, hour, self.without_previous_owner_events(harness, hour, rows)):
                     existing.discard(identifier)
                     body = wire.canonical(payload)
                     self.db.execute("INSERT OR REPLACE INTO desired VALUES (?, ?, ?, ?, ?)",

@@ -95,7 +95,7 @@ class ProbeState:
         )
         self.connection.commit()
 
-    def register_source(self, source: SourceObservation, observed_at: int | None = None) -> int:
+    def register_source(self, source: SourceObservation, observed_at: int | None = None) -> int | None:
         now = int(time.time()) if observed_at is None else observed_at
         row = self.connection.execute(
             "SELECT generation, file_identity, size FROM sources WHERE source_key = ?",
@@ -118,6 +118,10 @@ class ProbeState:
             )
         else:
             replaced = row["file_identity"] != source.file_identity or source.size < row["size"]
+            if not source.complete:
+                # Keep the last verified generation and size until a full
+                # read proves a replacement. Never enqueue a speculative reset.
+                return None if replaced else int(row["generation"])
             generation = int(row["generation"]) + (1 if replaced else 0)
             self.connection.execute(
                 """UPDATE sources
@@ -316,7 +320,7 @@ class ProbeState:
                 "UPDATE operations SET queued_sequence = NULL WHERE queued_sequence IS NOT NULL"
             ).rowcount
 
-    def ready_outbox(self, now: int | None = None, limit: int = 25) -> list[OutboxBatch]:
+    def ready_outbox(self, now: int | None = None, limit: int = 25, *, force_retry: bool = False) -> list[OutboxBatch]:
         current = int(time.time()) if now is None else now
         rows = self.connection.execute(
             """SELECT sequence, envelope_json, attempts, next_attempt_at FROM outbox
@@ -326,7 +330,7 @@ class ProbeState:
         ).fetchall()
         ready: list[OutboxBatch] = []
         for row in rows:
-            if int(row["next_attempt_at"]) > current:
+            if not force_retry and int(row["next_attempt_at"]) > current:
                 break
             ready.append(
                 OutboxBatch(
