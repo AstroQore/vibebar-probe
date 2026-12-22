@@ -75,9 +75,11 @@ Initial parsers may read only the configured equivalents of:
 - Claude Code: `.claude/projects/**/*.jsonl` and
   `.config/claude/projects/**/*.jsonl`.
 - AntiGravity CLI: `.gemini/antigravity-cli/conversations/*.db` (plus the
-  already documented IDE/legacy conversation roots when enabled).
+  already documented IDE/legacy conversation roots when enabled). v2 reads
+  only `gen_metadata(idx, data)`, `trajectory_metadata_blob(id, data)`, and
+  `steps(metadata)` to place token records on the clock.
 - Grok CLI: `.grok/sessions/**/updates.jsonl`, with documented sibling metadata
-  used only for model attribution.
+  used for model attribution and the fork boundary in `summary.json`.
 
 Never add auth files or broad config directories to this list. Codex service
 tier should be an explicit probe setting instead of reading an entire config

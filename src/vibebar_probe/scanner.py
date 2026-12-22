@@ -6,7 +6,8 @@ import json
 import logging
 import os
 import sqlite3
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -96,7 +97,8 @@ def _open_regular(path: Path) -> int | None:
     return descriptor
 
 
-def _jsonl(path: Path, *, strict: bool = False) -> Iterable[tuple[int, dict[str, Any]]]:
+def _jsonl(path: Path, *, strict: bool = False, on_bad_line: Callable[[], None] | None = None,
+           on_partial_tail: Callable[[], None] | None = None) -> Iterable[tuple[int, dict[str, Any]]]:
     """Yield only newline-terminated JSON objects with their byte offsets."""
     descriptor = _open_regular(path)
     if descriptor is None:
@@ -115,17 +117,33 @@ def _jsonl(path: Path, *, strict: bool = False) -> Iterable[tuple[int, dict[str,
                     while line and not line.endswith(b"\n"):
                         line = handle.readline(MAX_JSONL_LINE_BYTES + 1)
                         next_offset += len(line)
-                    raise ParserError("oversized JSONL record")
+                    if on_bad_line is None:
+                        raise ParserError("oversized JSONL record")
+                    if not line:
+                        if on_partial_tail is not None:
+                            on_partial_tail()
+                        break
+                    on_bad_line()
+                    offset = next_offset
+                    continue
                 if not line.endswith(b"\n"):
-                    if strict:
+                    if on_partial_tail is not None:
+                        on_partial_tail()
+                    if strict and on_bad_line is None:
                         raise ParserError("incomplete JSONL record")
                     break
                 try:
                     value = json.loads(line)
-                except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as error:
-                    raise ParserError("malformed JSONL record") from error
+                except (ValueError, UnicodeDecodeError, RecursionError) as error:
+                    if on_bad_line is None:
+                        raise ParserError("malformed JSONL record") from error
+                    on_bad_line()
+                    offset = next_offset
+                    continue
                 if isinstance(value, dict):
                     yield offset, value
+                elif on_bad_line is not None:
+                    on_bad_line()
                 elif strict:
                     raise ParserError("invalid JSONL object")
                 offset = next_offset
@@ -200,6 +218,8 @@ class UsageScanner:
         self.skipped_events = 0
         self.truncated_fields = 0
         self.inherited_events = 0
+        self.incomplete_sources = {}
+        self.omitted_total_only = 0
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
         statuses: dict[str, str] = {}
@@ -222,7 +242,7 @@ class UsageScanner:
                 statuses[tool] = "locked" if self.v2 and busy else "error"
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 statuses[tool] = "error"
-        return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events, self.truncated_fields, self.inherited_events)
+        return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events, self.truncated_fields, self.inherited_events, self.incomplete_sources, self.omitted_total_only)
 
     def _registered(self, tool, path):
         source = _observation(tool, path, self.secret)
@@ -259,15 +279,44 @@ class UsageScanner:
             key: value for key, value in native.items() if isinstance(value, str) and value
         })
 
+    @staticmethod
+    def _rollout_digest(path):
+        descriptor = _open_regular(path)
+        if descriptor is None:
+            return None
+        try:
+            with os.fdopen(descriptor, "rb") as handle:
+                digest = hashlib.sha256()
+                for block in iter(lambda: handle.read(65536), b""):
+                    digest.update(block)
+                return digest.digest()
+        except OSError:
+            return None
+
     def _scan_codex(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
         roots = [self.home / ".codex/sessions", self.home / ".codex/archived_sessions"]
         files = sorted({path for root in roots for path in _regular_files(root, suffix=".jsonl")})
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
+        fingerprints = defaultdict(set)
+        seen_files = set()
+        aliases = 0
+        if self.v2:
+            # Active before archive when both hold a copy.
+            files.sort(key=lambda path: (not path.is_relative_to(roots[0]), str(path)))
+            names = Counter(path.name for path in files)
         for path in files:
             source, generation = self._registered("codex", path)
             if not self.v2:
                 sources.append(source)
+            else:
+                if source.file_identity in seen_files:
+                    aliases += 1
+                    continue
+                digest = self._rollout_digest(path) if names[path.name] > 1 else None
+                if digest is not None and digest in fingerprints[path.name]:
+                    sources.append(source)
+                    continue
             model = "gpt-5"
             running = (0, 0, 0)
             previous: tuple[int, int, int] | None = None
@@ -449,6 +498,9 @@ class UsageScanner:
                 continue
             if self.v2:
                 sources.append(source)
+                seen_files.add(source.file_identity)
+                if digest is not None:
+                    fingerprints[path.name].add(digest)
             if responses:
                 by_counts = defaultdict(deque)
                 for index, fact in enumerate(responses):
@@ -467,7 +519,7 @@ class UsageScanner:
                         responses.append(fact)
                 file_facts = responses
             facts.extend(file_facts)
-        return facts, sources, "error" if self.v2 and len(sources) != len(files) else "ok" if files else "absent"
+        return facts, sources, "error" if self.v2 and len(sources) + aliases != len(files) else "ok" if files else "absent"
 
     @staticmethod
     def _ordinal(value):
@@ -520,7 +572,9 @@ class UsageScanner:
                     )
                     if self.v2 and not self._valid_event_text(session_id, message_id, request_id, message.get("model")):
                         continue
-                    if all(isinstance(value, str) and value for value in (session_id, message_id, request_id)):
+                    if self.v2 and all(isinstance(value, str) and value for value in (message_id, request_id)):
+                        event_key = opaque_key(self.secret, "claude-response", message_id, request_id)
+                    elif all(isinstance(value, str) and value for value in (session_id, message_id, request_id)):
                         event_key = opaque_key(
                             self.secret, "claude-event", session_id, message_id, request_id
                         )
@@ -561,7 +615,8 @@ class UsageScanner:
                 continue
             if self.v2:
                 sources.append(source)
-            for event_key, candidate in file_candidates:
+            candidates = dict(file_candidates).items() if self.v2 else file_candidates
+            for event_key, candidate in candidates:
                 existing = winners.get(event_key)
                 if existing is None or self._claude_wins(candidate, existing):
                     winners[event_key] = candidate
@@ -578,6 +633,8 @@ class UsageScanner:
     def _scan_grok(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
         root = self.home / ".grok/sessions"
         candidates = _regular_files(root, name="updates.jsonl")
+        if self.v2:
+            return self._scan_grok_turns(candidates, observed)
         updates_parents = {path.parent for path in candidates}
         candidates += [
             path
@@ -589,18 +646,14 @@ class UsageScanner:
         sources: list[SourceObservation] = []
         for path in files:
             source, generation = self._registered("grok", path)
-            if not self.v2:
-                sources.append(source)
+            sources.append(source)
             snapshots: list[tuple[float, int, int, str]] = []
             mtime = path.stat().st_mtime
             try:
                 fallback_model = self._grok_session_model(path.parent) or "grok-build"
                 timeline = self._grok_timeline(path.parent)
-                native_facts = []
-                for offset, obj in _jsonl(path, strict=self.v2):
+                for offset, obj in _jsonl(path):
                     params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
-                    if self.v2:
-                        native_facts.extend(self._grok_native(obj, params, source, generation, offset, observed, mtime, timeline, fallback_model))
                     meta = obj.get("_meta") if isinstance(obj.get("_meta"), dict) else params.get("_meta")
                     if not isinstance(meta, dict) or "totalTokens" not in meta:
                         continue
@@ -615,11 +668,6 @@ class UsageScanner:
                     snapshots.append((epoch, offset, total, model))
             except ParserError as error:
                 _skip_source("grok", source, error)
-                continue
-            if self.v2:
-                sources.append(source)
-            if native_facts:
-                facts.extend(native_facts)
                 continue
             previous: int | None = None
             for epoch, offset, total, model in sorted(snapshots):
@@ -638,12 +686,89 @@ class UsageScanner:
                         self._bounded_text(model, 128),
                         total_only_tokens=delta,
                         accounting="total_only_estimate",
-                        session_pseudonym=self._session("grok", None, source) if self.v2 else None,
                     )
                 )
-        return facts, sources, "error" if self.v2 and len(sources) != len(files) else "ok" if files else "absent"
+        return facts, sources, "ok" if files else "absent"
 
-    def _grok_native(self, obj, params, source, generation, offset, observed, mtime, timeline, fallback):
+    @staticmethod
+    def _grok_summary_date(directory):
+        descriptor = _open_regular(directory / "summary.json")
+        if descriptor is None:
+            return None, False
+        try:
+            with os.fdopen(descriptor, "rb") as handle:
+                value = json.loads(handle.read(MAX_JSONL_LINE_BYTES + 1))
+            if not isinstance(value, dict):
+                return None, False
+            created = value.get("created_at")
+            date = datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp() if isinstance(created, str) else None
+            parent = value.get("parent_session_id")
+            return date, isinstance(parent, str) and bool(parent.strip())
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return None, False
+
+    def _scan_grok_turns(self, files, observed):
+        facts, sources, seen = [], [], set()
+        incomplete = 0
+        ordered = [(self._grok_summary_date(path.parent), path) for path in files]
+        for (created, fork), path in sorted(ordered, key=lambda row: (row[0][0] or 0, row[1])):
+            try:
+                source, generation = self._registered("grok", path)
+                try:
+                    fallback = self._grok_session_model(path.parent)
+                except (OSError, ValueError, RecursionError):
+                    fallback = None
+                if fallback is None:
+                    try:
+                        timeline = self._grok_timeline(path.parent)
+                        fallback = timeline[-1][1] if timeline else "grok-build"
+                    except (ParserError, OSError, ValueError, OverflowError):
+                        fallback = "grok-build"
+                before = self.skipped_events
+                partial_tail = False
+
+                def bad_line():
+                    self.skipped_events += 1
+
+                def mark_partial_tail():
+                    nonlocal partial_tail
+                    partial_tail = True
+
+                candidates = []
+                earliest = int(created) if fork and created is not None else None
+                for offset, obj in _jsonl(path, strict=True, on_bad_line=bad_line, on_partial_tail=mark_partial_tail):
+                    params = obj.get("params")
+                    params = params if isinstance(params, dict) else {}
+                    meta = params.get("_meta") or obj.get("_meta")
+                    update = params.get("update")
+                    if isinstance(meta, dict) and "totalTokens" in meta and (
+                        not isinstance(update, dict) or not isinstance(update.get("usage"), dict)
+                    ):
+                        self.omitted_total_only += 1
+                    if not params:
+                        continue
+                    try:
+                        candidates.extend(self._grok_native(
+                            obj, params, source, generation, offset, observed, fallback, earliest
+                        ))
+                    except (ValueError, OverflowError, OSError):
+                        bad_line()
+            except (ParserError, OSError) as exc:
+                incomplete += 1
+                logger.warning("skipping unreadable Grok usage file (%s)", type(exc).__name__)
+                continue
+            complete = before == self.skipped_events and not partial_tail
+            incomplete += not complete
+            sources.append(replace(source, complete=complete))
+            for fact in candidates:
+                if fact.event_key not in seen:
+                    seen.add(fact.event_key)
+                    facts.append(fact)
+        self.incomplete_sources["grok"] = incomplete
+        status = "unsupported" if not facts and self.omitted_total_only else "ok" if sources else "error" if files else "absent"
+        return facts, sources, status
+
+    def _grok_native(self, obj, params, source, generation, offset, observed, fallback, earliest=None):
         update = params.get("update")
         if not isinstance(update, dict) or update.get("sessionUpdate") != "turn_completed":
             return
@@ -655,11 +780,30 @@ class UsageScanner:
         native_models = isinstance(rows, dict) and bool(rows)
         meta = params.get("_meta")
         meta = meta if isinstance(meta, dict) else {}
-        raw_ms = meta.get("agentTimestampMs")
-        occurred = timestamp(_int(raw_ms) / 1000) if _int(raw_ms) else _date(obj.get("timestamp"), mtime)
+        raw_ms, raw_date = meta.get("agentTimestampMs"), obj.get("timestamp")
+        if raw_ms is not None:
+            try:
+                epoch = float(raw_ms) / 1000
+            except (TypeError, ValueError):
+                epoch = None
+        else:
+            epoch = None
+        if epoch is None:
+            if isinstance(raw_date, str):
+                epoch = datetime.fromisoformat(raw_date.replace("Z", "+00:00")).timestamp()
+            elif isinstance(raw_date, (int, float)):
+                epoch = float(raw_date) / (1000 if raw_date > 100_000_000_000 else 1)
+            else:
+                self.skipped_events += 1
+                return
+        occurred = timestamp(epoch)
+        if earliest is not None and epoch < earliest:
+            self.inherited_events += 1
+            return
+        native = meta.get("eventId")
+        native = native.strip() if isinstance(native, str) else None
         if not native_models:
-            epoch = datetime.fromisoformat(occurred.replace("Z", "+00:00")).timestamp()
-            rows = {self._grok_model_at(epoch, timeline, fallback): counts or {}}
+            rows = {fallback: counts or {}}
         for model, row in rows.items():
             if not model or not isinstance(row, dict) or not self._valid_event_text(model, meta.get("eventId")):
                 continue
@@ -670,11 +814,12 @@ class UsageScanner:
             if prompt or output or failed:
                 yield UsageFact(
                     source.source_key, generation,
+                    opaque_key(self.secret, "grok-turn", native, model) if native else
                     opaque_key(self.secret, "event", source.source_key, generation, offset, model),
                     "grok", occurred, observed, self._bounded_text(model, 128),
                     input_tokens=prompt - read - write, output_tokens=output,
                     cache_read_tokens=read, cache_creation_tokens=write,
-                    portable_id=self._native_id("grokBuild", event_id=meta.get("eventId"), model=model) if native_models else None,
+                    portable_id=self._native_id("grokBuild", event_id=native, model=model) if native_models else None,
                     session_pseudonym=self._session("grok", params.get("sessionId"), source),
                     request_status="failed" if failed else "succeeded",
                 )
@@ -722,7 +867,7 @@ class UsageScanner:
                 continue
             try:
                 value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            except (OSError, ValueError, UnicodeDecodeError, RecursionError):
                 continue
             if not isinstance(value, dict):
                 continue
@@ -746,57 +891,98 @@ class UsageScanner:
         pb_exists = any(_regular_files(root, suffix=".pb") for root in roots)
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
-        partial = False
+        incomplete = 0
         for path in files:
-            source, generation = self._registered("antigravity", path)
+            try:
+                source, generation = self._registered("antigravity", path)
+                rows, base, step_dates = self._antigravity_rows(path)
+            except (OSError, sqlite3.Error) as error:
+                if not self.v2:
+                    raise
+                incomplete += 1
+                logger.warning("skipping unreadable AntiGravity database (%s)", type(error).__name__)
+                continue
             complete = True
             previous_cache = 0
-            uri = f"file:{quote(str(path.resolve()), safe='/')}?mode=ro"
-            connection = sqlite3.connect(uri, uri=True)
-            try:
-                connection.execute("PRAGMA query_only=ON")
-                rows = connection.execute("SELECT idx, data FROM gen_metadata ORDER BY idx").fetchall()
-            finally:
-                connection.close()
+            turns = {}
             for row_index, blob in rows:
-                decoded = _decode_antigravity_turn(bytes(blob)) if isinstance(blob, bytes) else None
+                if not isinstance(blob, bytes):
+                    decoded = None
+                elif self.v2:
+                    decoded = _decode_antigravity_turn(blob, aligned=True, base=base, step_dates=step_dates)
+                else:
+                    decoded = _decode_antigravity_turn(blob)
                 if decoded is None:
                     if self.v2:
                         self.skipped_events += 1
                         complete = False
                     continue
-                cache_read = (
-                    decoded["cache"]
-                    if decoded["cache"] < previous_cache
-                    else decoded["cache"] - previous_cache
-                )
-                previous_cache = decoded["cache"]
+                if self.v2:
+                    cache_read = decoded["cache"]
+                else:
+                    cache_read = decoded["cache"] if decoded["cache"] < previous_cache else decoded["cache"] - previous_cache
+                    previous_cache = decoded["cache"]
                 if not any((decoded["input"], decoded["output"], cache_read, decoded["reasoning"], decoded["tool"])):
                     continue
                 native = decoded["request_id"] or row_index
-                facts.append(
-                    UsageFact(
-                        source.source_key,
-                        generation,
+                try:
+                    fact = UsageFact(
+                        source.source_key, generation,
                         opaque_key(self.secret, "antigravity-event", source.source_key, generation, native),
-                        "antigravity",
-                        timestamp(decoded["epoch"]),
-                        observed,
+                        "antigravity", timestamp(decoded["epoch"]), observed,
                         self._bounded_text(decoded["model"] or "antigravity-default", 128),
-                        input_tokens=decoded["input"],
-                        output_tokens=decoded["output"],
-                        cache_read_tokens=cache_read,
-                        reasoning_tokens=decoded["reasoning"],
-                        tool_tokens=decoded["tool"],
-                        accounting="exact",
-                        parser_version=2,
+                        input_tokens=decoded["input"], output_tokens=decoded["output"],
+                        cache_read_tokens=cache_read, reasoning_tokens=decoded["reasoning"], tool_tokens=decoded["tool"],
+                        accounting="exact", parser_version=4 if self.v2 else 2,
                         session_pseudonym=self._session("antigravity", None, source) if self.v2 else None,
                     )
-                )
+                except (ValueError, OSError, OverflowError):
+                    if not self.v2:
+                        raise
+                    self.skipped_events += 1
+                    complete = False
+                    continue
+                if self.v2:
+                    turns[native] = fact
+                else:
+                    facts.append(fact)
+            facts.extend(turns.values())
             sources.append(replace(source, complete=complete))
-            partial |= not complete
-        status = "error" if partial else "ok" if files else ("unsupported" if pb_exists else "absent")
+            incomplete += not complete
+        if self.v2:
+            self.incomplete_sources["antigravity"] = incomplete
+        status = "ok" if sources else "error" if files else "unsupported" if pb_exists else "absent"
         return facts, sources, status
+
+    def _antigravity_rows(self, path):
+        uri = f"file:{quote(str(path.resolve()), safe='/')}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25 if self.v2 else 5)) as connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            rows = connection.execute("SELECT idx, data FROM gen_metadata ORDER BY idx").fetchall()
+            if not self.v2:
+                return rows, None, {}
+            base = None
+            tables = {row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('trajectory_metadata_blob','steps')"
+            )}
+            if "trajectory_metadata_blob" in tables:
+                row = connection.execute("SELECT data FROM trajectory_metadata_blob ORDER BY id LIMIT 1").fetchone()
+                if row and isinstance(row[0], bytes):
+                    base = _protobuf_timestamp(_message(row[0], 2), positive=True)
+            dates, ambiguous = {}, set()
+            if "steps" in tables:
+                for (blob,) in connection.execute("SELECT metadata FROM steps"):
+                    if not isinstance(blob, bytes):
+                        continue
+                    key = _message(blob, 12), _message(_message(blob, 9), 7)
+                    date = _protobuf_timestamp(_message(blob, 1))
+                    if not all(key) or date is None:
+                        continue
+                    if key in dates and dates[key] != date:
+                        ambiguous.add(key)
+                    dates[key] = date
+            return rows, base, {key: value for key, value in dates.items() if key not in ambiguous}
 
 
 def _read_varint(data: bytes, index: int) -> tuple[int, int] | None:
@@ -878,23 +1064,41 @@ def _metadata(data: bytes, number: int, wanted: str) -> str | None:
     return None
 
 
-def _decode_antigravity_turn(blob: bytes) -> dict[str, Any] | None:
+def _protobuf_timestamp(block, *, positive=False):
+    seconds = _fields(block, 1, 0)
+    nanos = _varint(block, 2)
+    if not seconds or (positive and seconds[0] == 0) or nanos >= 1_000_000_000:
+        return None
+    return seconds[0] + nanos / 1_000_000_000
+
+
+def _decode_antigravity_turn(blob: bytes, *, aligned=False, base=None, step_dates=None) -> dict[str, Any] | None:
     outer = _message(blob, 1)
     if not outer:
         return None
     usage = _message(outer, 4)
-    time_block = _message(_message(outer, 9), 4)
-    seconds = _varint(time_block, 1)
-    if seconds <= 0:
-        return None
-    nanos = _varint(time_block, 2)
+    system = _message(outer, 9)
+    time_block = _message(system, 4)
+    prompt, output, cache = (_varint(usage, number) for number in (2, 3, 5))
+    reasoning, tool = _varint(usage, 9), _varint(usage, 10)
+    if aligned:
+        output = output or reasoning + tool
+        reasoning = tool = 0
+        epoch = _protobuf_timestamp(time_block)
+        if epoch is None and step_dates:
+            epoch = step_dates.get((_message(blob, 4), _message(usage, 7)))
+        relative = _fields(system, 10, 2)
+        if epoch is None and base is not None and relative:
+            epoch = base + _varint(relative[0], 1) / 1000
+        if epoch is None and any((prompt, output, cache)):
+            return None
+    else:
+        seconds = _varint(time_block, 1)
+        if seconds <= 0:
+            return None
+        epoch = seconds + _varint(time_block, 2) / 1_000_000_000
     return {
-        "input": _varint(usage, 2),
-        "output": _varint(usage, 3),
-        "cache": _varint(usage, 5),
-        "reasoning": _varint(usage, 9),
-        "tool": _varint(usage, 10),
-        "request_id": _string(usage, 11),
-        "epoch": seconds + nanos / 1_000_000_000,
+        "input": prompt, "output": output, "cache": cache, "reasoning": reasoning, "tool": tool,
+        "request_id": _string(usage, 11), "epoch": epoch,
         "model": _string(outer, 21) or _metadata(outer, 20, "model_enum") or _string(outer, 19),
     }

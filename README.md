@@ -104,6 +104,8 @@ through a grace period to catch late arrivals. If v1 is unavailable,
 `migrate --from-hour` selects a boundary and checks local files before a
 past-hour backfill.
 
+V2 reads AntiGravity relative clocks and per-request cache counts, and counts only completed Grok turns. Context-size totals were historically counted by v1. See the protocol guide for incomplete-source diagnostics and the remaining Codex differences. Existing v1 uploads retain their original parsing rules.
+
 ## Multiple workspaces
 
 One machine can join several workspaces at once. Each `--profile` is an

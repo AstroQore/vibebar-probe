@@ -138,7 +138,7 @@ class Regressions(unittest.TestCase):
         path = self.root / ".grok/sessions/example/updates.jsonl"
         path.parent.mkdir(parents=True)
         usage = [{"modelUsage": {"synthetic-model": {"inputTokens": 10}}}, {"inputTokens": 12}]
-        path.write_text("".join(json.dumps({"params": {"update": {
+        path.write_text("".join(json.dumps({"timestamp": "2030-01-01T00:00:00Z", "params": {"update": {
             "sessionUpdate": "turn_completed", "usage": row}}}) + "\n" for row in usage))
         with Local(database_path(self.state)) as local:
             facts = self.scan(local).facts

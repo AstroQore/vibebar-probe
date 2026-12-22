@@ -70,9 +70,13 @@ The hour can be changed before the first marker is accepted. When a prior
 request may have been accepted, the probe resolves that receipt by retrying
 the identical bytes before allowing a change. An accepted hour stays fixed
 through restart, heartbeat, and rejoin. After revocation, a replacement
-identity replays from the latest usage hour the old identity successfully
-published, inclusive. With no previous usage it starts at the later of the
-handoff hour and the current UTC hour.
+identity starts at the handoff hour if the old identity never sent usage.
+An ambiguous usage commit sets the replay start to that batch's earliest
+hour. Otherwise it starts at the earlier of the last accepted usage hour
+and the earliest unacknowledged changed hour. Joining a different workspace
+discards the old plan and schedules a fresh handoff if v1 is available.
+A scheduled hour that expires before the marker could be accepted is
+rescheduled. An ambiguous marker receipt preserves the original hour.
 
 | Migration phase | Status and action |
 | --- | --- |
@@ -127,7 +131,28 @@ Copied logs can count twice for events with a null ID.
 
 Project paths are null and session IDs are represented by probe-local keyed
 pseudonyms. Provider credentials, transcripts and raw session identifiers
-stay local. Grok logs exposing only cumulative total tokens appear as
-unsupported in v2 because its usage schema has no total-only counter. Separate
-AntiGravity reasoning and tool counters have no v2 payload fields. The device
-time zone uses the service's `TZ` zone when configured, with UTC as the default.
+stay local.
+
+The v2 Grok reader counts completed turns. It skips inherited fork history
+and deduplicates turns by event ID and model. Oversized or invalid lines
+increment `events_skipped`; an unfinished final line is retried on the next
+scan. Model metadata errors fall back without discarding turn usage.
+`grok_total_only_omitted` counts context-size snapshots intentionally
+excluded from v2. v1 historically used their deltas as token totals.
+
+The v2 AntiGravity reader opens each database read-only, including visible WAL
+frames. It uses an absolute request time, a matching model step, or the
+trajectory start plus relative milliseconds, in that order. Cache reads are
+per request. Output uses the recorded output count, with reasoning plus tool
+tokens as a fallback when output is zero. A damaged database does not prevent
+reading its siblings. A partial replacement keeps the previous generation.
+
+`incomplete_sources` counts affected Grok files and AntiGravity databases
+per harness. When readable siblings remain, the harness can report `ok`
+alongside this count. Codex deduplicates copied plain rollouts across live and
+archived directories. Compressed `.jsonl.zst` rollouts and guardian copies
+are outside this reader. Claude keeps the final update for a response within
+a transcript. These parser changes apply only to v2. An installed v1 probe
+keeps its original parser and upload behavior, so the changes do not requeue
+or renumber any v1 outbox item. The device time zone uses the service's
+`TZ` setting, defaulting to UTC.

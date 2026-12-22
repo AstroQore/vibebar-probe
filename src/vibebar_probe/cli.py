@@ -429,7 +429,7 @@ def _continue_legacy(local, run_legacy, drain):
                    "v1_error": legacy.get("last_upload_error")}
     except wire.Rejected as exc:
         drain.confirm(plan, False)
-        backlog = dict(local.get("legacy_backlog", {}), v1_error=exc.code)
+        backlog = dict(local.get("legacy_backlog", {}), v1_error=exc.code, v1_retire_candidate_at=None)
         with local.db:
             local.set("legacy_backlog", backlog)
         return

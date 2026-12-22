@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -113,3 +113,5 @@ class ScanResult:
     skipped_events: int = 0
     truncated_fields: int = 0
     inherited_events: int = 0
+    incomplete_sources: dict[str, int] = field(default_factory=dict)
+    omitted_total_only: int = 0

@@ -197,6 +197,7 @@ def legacy_file_check(state_path, hour, snapshot):
               "v2_skipped_events": snapshot.skipped_events,
               "v2_inherited_history": snapshot.inherited_events,
               "v2_truncated_fields": snapshot.truncated_fields, "ledger_unreadable": False, "ledger_absent": False}
+    report["v2_grok_total_only_observed"] = snapshot.omitted_total_only
     report["v2_grok_total_only"] = sum(
         fact.tool == "grok" and fact.total_only_tokens is not None and _parse_timestamp(fact.occurred_at) >= start
         for fact in snapshot.facts
@@ -479,6 +480,8 @@ def status(local):
     state = local.get("status", "pairing_pending" if local.get("legacy_retired") else "not_configured")
     return {"protocol_version": 2, "device_id": local.get("joined"),
             "events_skipped": local.get("events_skipped", 0),
+            "incomplete_sources": local.get("incomplete_sources", {}),
+            "grok_total_only_omitted": local.get("grok_total_only_omitted", 0),
             "fields_truncated": local.get("fields_truncated", 0),
             "migration_phase": migration_phase(local),
             "migration_usage_floor": local.get("migration_usage_floor"),
@@ -798,12 +801,11 @@ class Writer:
         skipped = result.skipped_events + self.local.ingest(
             result.facts, cutoff, plan=sources_plan, sources=result.sources)
         sources = {HARNESSES[tool]: value for tool, value in result.statuses.items()}
-        grok = [fact.total_only_tokens for fact in result.facts if fact.tool == "grok"]
-        if sources.get("grokBuild") == "ok" and grok and all(total is not None for total in grok):
-            sources["grokBuild"] = "unsupported"
         with self.local.db:
             self.local.set("sources", sources)
             self.local.set("events_skipped", skipped)
+            self.local.set("incomplete_sources", {HARNESSES[tool]: count for tool, count in result.incomplete_sources.items()})
+            self.local.set("grok_total_only_omitted", result.omitted_total_only)
             self.local.set("fields_truncated", result.truncated_fields)
         if relay_error:
             raise relay_error

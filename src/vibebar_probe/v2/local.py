@@ -126,7 +126,9 @@ class Local:
             self.db.execute("DELETE FROM event_sources WHERE event_key = ?", (event_key,))
 
     def ingest(self, facts, cutoff, *, plan=None, sources=()):
-        skipped, codex_keys = 0, {}
+        skipped = 0
+        reconcile = {source.source_key: set() for source in sources
+                     if source.complete and source.tool in ("codex", "grok", "claude")}
         with self.db:
             rejected = self.apply_sources(plan, sources) if plan is not None else set()
             self.db.execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT harness, hour FROM events WHERE hour < ?",
@@ -146,8 +148,8 @@ class Local:
                 except (ValueError, OverflowError, OSError):
                     skipped += 1
                     continue
-                if fact.tool == "codex":
-                    codex_keys.setdefault(fact.source_key, set()).add(fact.event_key)
+                if fact.source_key in reconcile:
+                    reconcile[fact.source_key].add(fact.event_key)
                 if hour < cutoff:
                     continue
                 harness = HARNESSES[fact.tool]
@@ -163,7 +165,7 @@ class Local:
                     self.db.execute("INSERT OR IGNORE INTO dirty VALUES (?, ?)", previous[:2])
                 self.db.execute("INSERT OR IGNORE INTO dirty VALUES (?, ?)", row[:2])
                 self.db.execute("INSERT OR REPLACE INTO events VALUES (?, ?, ?, ?, ?)", (fact.event_key, *row))
-            for source, keep in codex_keys.items():
+            for source, keep in reconcile.items():
                 self.drop_source(source, keep)
         for harness, hour in self.db.execute("SELECT harness, hour FROM dirty").fetchall():
             with self.db:

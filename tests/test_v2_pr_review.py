@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 import sqlite3
+from contextlib import closing
 
 from vibebar_probe.scanner import UsageScanner
 from vibebar_probe import cli
@@ -68,11 +69,12 @@ class WriterReviewTests(unittest.TestCase):
                 db.close()
         good = {"input": 2, "output": 1, "cache": 0, "reasoning": 0, "tool": 0,
                 "epoch": 1893499201, "request_id": None, "model": "synthetic"}
-        with patch("vibebar_probe.scanner._decode_antigravity_turn", side_effect=lambda blob: good if blob == b"good" else None):
+        with patch("vibebar_probe.scanner._decode_antigravity_turn", side_effect=lambda blob, **_: good if blob == b"good" else None):
             result = UsageScanner(self.settings, bytes(32), lambda _: 1, v2=True).scan()
         self.assertEqual(len(result.facts), 2)
         self.assertEqual(result.skipped_events, 1)
-        self.assertEqual(result.statuses["antigravity"], "error")
+        self.assertEqual(result.statuses["antigravity"], "ok")
+        self.assertEqual(result.incomplete_sources["antigravity"], 1)
 
     def test_long_claude_fields_keep_both_events(self):
         path = self.root / ".claude/projects/synthetic.jsonl"
@@ -315,6 +317,73 @@ class WriterReviewTests(unittest.TestCase):
                 self.assertTrue(writer.service_heartbeat({}, force=True))
                 self.assertFalse(writer.heartbeat({}, 124))
                 self.assertTrue(writer.service_heartbeat({}, force=True))
-            self.assertEqual([marker for _, marker in observed], [expected] * 4)
+                writer.stopping = lambda: False
+                now = local.get("heartbeat") + client.INTERVAL
+                with patch.object(client, "clock", return_value=now), patch.object(client, "Thread"), patch.object(
+                    client, "Future"
+                ) as future:
+                    future.return_value.done.return_value = False
+                    future.return_value.result.side_effect = [client.ScanTimeout(), ("scan", None)]
+                    self.assertEqual(writer.scan(SimpleNamespace())[0], "scan")
+            self.assertEqual([marker for _, marker in observed], [expected] * 5)
             self.assertEqual(observed[0][0], observed[1][0])
             self.assertNotEqual(observed[2][0], observed[3][0])
+
+
+    def test_v1_join_keeps_transient_incomplete_response_and_rejects_409(self):
+        import http.client
+
+        path = self.root / "legacy.sqlite"
+        with closing(ProbeState(str(path))) as state, state.connection:
+            state.connection.execute("INSERT INTO outbox VALUES (1, '{}', 1, NULL, 0, 1, NULL)")
+        args = SimpleNamespace(state=str(path), config="synthetic", identity="synthetic")
+        config = SimpleNamespace(relay_url="http://127.0.0.1:1", workspace_id="synthetic",
+                                 device_id="synthetic", bearer_token="synthetic")
+        with patch.object(cli, "load_config", return_value=config), patch.object(cli, "load_identity"), patch(
+            "urllib.request.OpenerDirector.open", side_effect=http.client.IncompleteRead(b"")
+        ):
+            self.assertTrue(cli._legacy_available(args))
+        with closing(ProbeState(str(path))) as state, state.connection:
+            self.assertEqual(state.connection.execute("SELECT last_error FROM outbox").fetchone()[0], "transport_error")
+            state.connection.execute("UPDATE outbox SET last_error='http_409'")
+        self.assertFalse(cli._legacy_available(args))
+
+    def test_permanently_stuck_v1_can_retire_after_confirmed_grace(self):
+        with Local(self.root / "writer.sqlite") as local:
+            with local.db:
+                local.set("identity", {"settings": {"prior": "synthetic", "migration_grace_seconds": 0}})
+                local.set("migration_plan", {"hour": "2030-01-01T12:00:00Z"})
+                local.set("migration_published", True)
+            legacy = lambda: {"state": {"outbox_pending": 3, "unbatched_operations": 1},
+                              "sources": {}, "last_upload_error": "http_409"}
+            timer = cli.LegacyDrain()
+            with patch.object(client, "clock", return_value=1893499200), patch.object(
+                cli.time, "monotonic", side_effect=[0, 300, 600]
+            ):
+                for _ in range(3):
+                    cli._continue_legacy(local, legacy, timer)
+            self.assertTrue(local.get("legacy_retired"))
+            self.assertEqual(local.get("legacy_backlog")["v1_outbox_pending"], 3)
+            self.assertTrue(local.get("legacy_backlog")["v1_stuck"])
+
+    def test_v2_database_failure_does_not_stop_active_v1(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        state_path = self.root / "legacy.sqlite"
+        v2_path = Path(str(state_path) + ".v2")
+        with Local(v2_path) as local, local.db:
+            local.set("identity", {"settings": {"prior": "synthetic"}})
+            local.set("joined", "synthetic")
+            local.set("migration_plan", {"hour": "2030-01-01T12:00:00Z"})
+        args = SimpleNamespace(command="run-once", state=str(state_path), config="synthetic", identity="synthetic")
+        legacy = {"state": {"outbox_pending": 1, "unbatched_operations": 0}, "sources": {}}
+        output = StringIO()
+        with patch.object(cli, "load_config", return_value=SimpleNamespace(scan_interval_seconds=60)), patch.object(
+            cli, "load_identity"
+        ), patch.object(cli, "_cycle", return_value=(None, legacy)) as cycle, patch.object(
+            client, "run_cycle", side_effect=sqlite3.OperationalError("synthetic failure")
+        ), redirect_stdout(output):
+            cli._run(args, v2_path)
+        cycle.assert_called_once()
+        self.assertEqual(json.loads(output.getvalue())["v1_outbox_pending"], 1)
