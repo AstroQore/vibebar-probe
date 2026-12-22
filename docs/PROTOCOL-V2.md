@@ -140,7 +140,7 @@ scan. Model metadata errors fall back without discarding turn usage.
 `grok_total_only_omitted` counts context-size snapshots intentionally
 excluded from v2. v1 historically used their deltas as token totals.
 
-The v2 AntiGravity reader opens each database read-only, including visible WAL
+The AntiGravity reader in both modes opens each database read-only, including visible WAL
 frames. It uses an absolute request time, a matching model step, or the
 trajectory start plus relative milliseconds, in that order. Cache reads are
 per request. Output uses the recorded output count, with reasoning plus tool
@@ -152,7 +152,18 @@ per harness. When readable siblings remain, the harness can report `ok`
 alongside this count. Codex deduplicates copied plain rollouts across live and
 archived directories. Compressed `.jsonl.zst` rollouts and guardian copies
 are outside this reader. Claude keeps the final update for a response within
-a transcript. These parser changes apply only to v2. An installed v1 probe
-keeps its original parser and upload behavior, so the changes do not requeue
-or renumber any v1 outbox item. The device time zone uses the service's
+a transcript. The Grok, Codex, and Claude changes apply only to v2.
+
+The AntiGravity v1 producer keeps the existing event key for each request.
+It reports parser version 4, queues recovered facts and corrections at new
+sequences, and leaves existing encrypted outbox rows untouched. The v1
+payload retains separate reasoning and tool details when the provider supplies
+a nonzero output count. When their sum supplies the output, only output
+carries those tokens. The Mac ledger upserts each event key within its
+workspace and producer, replacing the previously imported values. The
+daemon creates at most one new v1 batch per scan cycle. Each batch is capped
+at 1,000,000 JSON bytes, and the transport sends ready batches in sequence.
+Backoff on the oldest pending batch can delay the backfill.
+
+The device time zone uses the service's
 `TZ` setting, defaulting to UTC.

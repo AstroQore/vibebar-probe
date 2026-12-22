@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -81,7 +82,7 @@ def proto_field(number: int, value: int | bytes | str) -> bytes:
     return proto_varint((number << 3) | 2) + proto_varint(len(raw)) + raw
 
 
-def antigravity_blob(cache: int = 40) -> bytes:
+def antigravity_blob(cache: int = 40, *, request_id: str = "synthetic-request") -> bytes:
     usage = b"".join(
         [
             proto_field(2, 10),
@@ -89,7 +90,7 @@ def antigravity_blob(cache: int = 40) -> bytes:
             proto_field(5, cache),
             proto_field(9, 2),
             proto_field(10, 1),
-            proto_field(11, "synthetic-request"),
+            proto_field(11, request_id),
         ]
     )
     clock = proto_field(1, 1_700_000_000) + proto_field(2, 500_000_000)
@@ -244,7 +245,7 @@ class ScannerTests(ProbeFixture):
         connection.execute("CREATE TABLE gen_metadata(idx INTEGER, data BLOB)")
         connection.executemany(
             "INSERT INTO gen_metadata(idx, data) VALUES(?, ?)",
-            [(1, antigravity_blob(40)), (2, antigravity_blob(55))],
+            [(1, antigravity_blob(40)), (2, antigravity_blob(55, request_id="synthetic-second-request"))],
         )
         connection.commit()
         connection.close()
@@ -259,12 +260,61 @@ class ScannerTests(ProbeFixture):
         self.assertEqual(by_tool["codex"][0].cache_read_tokens, 80)
         self.assertEqual(len(by_tool["claude"]), 1)
         self.assertEqual([fact.total_only_tokens for fact in by_tool["grok"]], [100, 40])
-        self.assertEqual([fact.cache_read_tokens for fact in by_tool["antigravity"]], [40, 15])
+        self.assertEqual([fact.cache_read_tokens for fact in by_tool["antigravity"]], [40, 55])
         serialized = canonical_json([fact.operation() for fact in result.facts]).decode()
         self.assertNotIn(secret_text, serialized)
         self.assertNotIn(str(self.home), serialized)
         self.assertNotIn("private-session-id", serialized)
         self.assertNotIn(self.config.bearer_token, serialized)
+
+    def test_antigravity_v1_upgrade_reuses_event_key_and_preserves_outbox(self) -> None:
+        path = self.home / ".gemini/antigravity-cli/conversations/synthetic.db"
+        path.parent.mkdir(parents=True)
+        relative = proto_field(1, proto_field(4, b"".join(
+            proto_field(key, value) for key, value in (
+                (2, 11), (5, 8), (9, 3), (10, 4), (11, "synthetic-relative")
+            )
+        )) + proto_field(9, proto_field(10, proto_field(1, 2000))))
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE gen_metadata(idx INTEGER, data BLOB)")
+            db.execute("CREATE TABLE trajectory_metadata_blob(id INTEGER, data BLOB)")
+            db.execute("INSERT INTO trajectory_metadata_blob VALUES (1, ?)",
+                       (proto_field(2, proto_field(1, 1_700_000_000)),))
+            db.executemany("INSERT INTO gen_metadata VALUES (?, ?)", (
+                (1, antigravity_blob(40, request_id="synthetic-first")),
+                (2, antigravity_blob(55, request_id="synthetic-second")),
+                (3, relative),
+            ))
+        db.close()
+        facts = self.scanner().scan().facts
+        self.assertEqual([fact.cache_read_tokens for fact in facts], [40, 55, 8])
+        self.assertEqual([(f.output_tokens, f.reasoning_tokens, f.tool_tokens) for f in facts],
+                         [(3, 2, 1), (3, 2, 1), (7, 0, 0)])
+        self.assertEqual(facts[-1].occurred_at, "2023-11-14T22:13:22Z")
+        self.assertEqual({fact.parser_version for fact in facts}, {4})
+
+        # Reconstruct old observations for the absolute-time rows. The old
+        # parser could not place the relative-time request on the clock.
+        old = (replace(facts[0], parser_version=2),
+               replace(facts[1], parser_version=2, cache_read_tokens=15))
+        self.assertEqual(self.state.record_facts(old), 2)
+        enqueue_args = dict(config=self.config, identity=self.identity,
+                            source_statuses={"antigravity": "ok"}, last_scan_at=facts[0].observed_at)
+        self.assertEqual(self.state.enqueue(**enqueue_args), 1)
+        before = self.state.connection.execute("SELECT envelope_json FROM outbox WHERE sequence=1").fetchone()[0]
+
+        self.assertEqual(self.state.record_facts(facts), 3)
+        self.assertEqual(self.state.status()["unbatched_operations"], 3)
+        self.assertEqual(self.state.enqueue(**enqueue_args), 2)
+        rows = self.state.connection.execute("SELECT sequence, envelope_json FROM outbox ORDER BY sequence").fetchall()
+        self.assertEqual(tuple(rows[0]), (1, before))
+        self.assertEqual([row[0] for row in rows], [1, 2])
+        sent = [json.loads(decrypt_ingest_for_test(json.loads(row[1]), self.recipient_private))["operations"]
+                for row in rows]
+        self.assertEqual({op["event_key"] for op in sent[0]}, {fact.event_key for fact in facts[:2]})
+        self.assertEqual({op["event_key"] for op in sent[1]}, {fact.event_key for fact in facts})
+        self.assertEqual(self.state.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 3)
+        self.assertEqual(self.state.record_facts(self.scanner().scan().facts), 0)
 
     def test_marks_pb_only_antigravity_as_unsupported(self) -> None:
         path = self.home / ".gemini/antigravity-cli/conversations/example.pb"
@@ -436,13 +486,18 @@ class StateTests(ProbeFixture):
             for index in range(3000)
         ]
         self.assertEqual(self.state.record_facts(facts), 3000)
-        self.state.enqueue(
-            config=self.config,
-            identity=self.identity,
-            source_statuses={"codex": "ok"},
-            last_scan_at="2026-08-03T06:01:00Z",
-            now=1_754_200_000,
-        )
+        with mock.patch("vibebar_probe.state.encrypt_ingest", wraps=encrypt_ingest) as seal:
+            self.state.enqueue(
+                config=self.config,
+                identity=self.identity,
+                source_statuses={"codex": "ok"},
+                last_scan_at="2026-08-03T06:01:00Z",
+                now=1_754_200_000,
+            )
+        for call in seal.call_args_list:
+            operations = call.args[0]["operations"]
+            size = sum(len(canonical_json(op)) for op in operations)
+            self.assertLessEqual(4 * ((size + 2) // 3), MAX_ENVELOPE_BYTES)
         batch = self.state.ready_outbox(now=1_754_200_000)[0]
         self.assertLessEqual(len(canonical_json(batch.envelope)), MAX_ENVELOPE_BYTES)
         self.assertGreater(self.state.status()["unbatched_operations"], 0)

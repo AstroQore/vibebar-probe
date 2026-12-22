@@ -162,14 +162,23 @@ def _cycle(
     scanned_at = timestamp()
     result = scanner.scan()
     changed = state.record_facts(result.facts)
-    if not any(status in ("error", "locked") for status in result.statuses.values()):
+    sources = result.statuses
+    scan_summary = {
+        "sources": sources,
+        "facts_observed": len(result.facts),
+        "events_skipped": result.skipped_events, "fields_truncated": result.truncated_fields,
+        "incomplete_sources": result.incomplete_sources,
+    }
+    # The fact list is no longer needed while rendering and sealing a batch.
+    del result
+    if not any(status in ("error", "locked") for status in sources.values()):
         with state.connection:
             state._set_metadata("last_scan_at", timestamp())
             state._set_metadata("last_scan_started_at", scanned_at)
     sequence = state.enqueue(
         config=config,
         identity=identity,
-        source_statuses=result.statuses,
+        source_statuses=sources,
         last_scan_at=scanned_at,
     )
     upload = RelayClient(config).upload_ready(state)
@@ -177,10 +186,7 @@ def _cycle(
     oldest = state.connection.execute("""SELECT last_error FROM outbox WHERE delivered_at IS NULL
         ORDER BY sequence LIMIT 1""").fetchone()
     return config, {
-        "sources": result.statuses,
-        "facts_observed": len(result.facts),
-        "events_skipped": result.skipped_events,
-        "fields_truncated": result.truncated_fields,
+        **scan_summary,
         "facts_changed": changed,
         "enqueued_sequence": sequence,
         "core_epoch": config.core_epoch,

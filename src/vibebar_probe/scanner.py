@@ -897,32 +897,18 @@ class UsageScanner:
                 source, generation = self._registered("antigravity", path)
                 rows, base, step_dates = self._antigravity_rows(path)
             except (OSError, sqlite3.Error) as error:
-                if not self.v2:
-                    raise
                 incomplete += 1
                 logger.warning("skipping unreadable AntiGravity database (%s)", type(error).__name__)
                 continue
             complete = True
-            previous_cache = 0
             turns = {}
             for row_index, blob in rows:
-                if not isinstance(blob, bytes):
-                    decoded = None
-                elif self.v2:
-                    decoded = _decode_antigravity_turn(blob, aligned=True, base=base, step_dates=step_dates)
-                else:
-                    decoded = _decode_antigravity_turn(blob)
+                decoded = _decode_antigravity_turn(blob, base=base, step_dates=step_dates) if isinstance(blob, bytes) else None
                 if decoded is None:
-                    if self.v2:
-                        self.skipped_events += 1
-                        complete = False
+                    self.skipped_events += 1
+                    complete = False
                     continue
-                if self.v2:
-                    cache_read = decoded["cache"]
-                else:
-                    cache_read = decoded["cache"] if decoded["cache"] < previous_cache else decoded["cache"] - previous_cache
-                    previous_cache = decoded["cache"]
-                if not any((decoded["input"], decoded["output"], cache_read, decoded["reasoning"], decoded["tool"])):
+                if not any((decoded["input"], decoded["output"], decoded["cache"])):
                     continue
                 native = decoded["request_id"] or row_index
                 try:
@@ -932,36 +918,30 @@ class UsageScanner:
                         "antigravity", timestamp(decoded["epoch"]), observed,
                         self._bounded_text(decoded["model"] or "antigravity-default", 128),
                         input_tokens=decoded["input"], output_tokens=decoded["output"],
-                        cache_read_tokens=cache_read, reasoning_tokens=decoded["reasoning"], tool_tokens=decoded["tool"],
-                        accounting="exact", parser_version=4 if self.v2 else 2,
+                        cache_read_tokens=decoded["cache"],
+                        reasoning_tokens=0 if self.v2 else decoded["reasoning"],
+                        tool_tokens=0 if self.v2 else decoded["tool"],
+                        accounting="exact", parser_version=4,
                         session_pseudonym=self._session("antigravity", None, source) if self.v2 else None,
                     )
                 except (ValueError, OSError, OverflowError):
-                    if not self.v2:
-                        raise
                     self.skipped_events += 1
                     complete = False
                     continue
-                if self.v2:
-                    turns[native] = fact
-                else:
-                    facts.append(fact)
+                turns[native] = fact
             facts.extend(turns.values())
             sources.append(replace(source, complete=complete))
             incomplete += not complete
-        if self.v2:
-            self.incomplete_sources["antigravity"] = incomplete
+        self.incomplete_sources["antigravity"] = incomplete
         status = "ok" if sources else "error" if files else "unsupported" if pb_exists else "absent"
         return facts, sources, status
 
     def _antigravity_rows(self, path):
         uri = f"file:{quote(str(path.resolve()), safe='/')}?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.25 if self.v2 else 5)) as connection:
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as connection:
             connection.execute("PRAGMA query_only=ON")
             connection.execute("BEGIN")
             rows = connection.execute("SELECT idx, data FROM gen_metadata ORDER BY idx").fetchall()
-            if not self.v2:
-                return rows, None, {}
             base = None
             tables = {row[0] for row in connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('trajectory_metadata_blob','steps')"
@@ -1072,7 +1052,7 @@ def _protobuf_timestamp(block, *, positive=False):
     return seconds[0] + nanos / 1_000_000_000
 
 
-def _decode_antigravity_turn(blob: bytes, *, aligned=False, base=None, step_dates=None) -> dict[str, Any] | None:
+def _decode_antigravity_turn(blob: bytes, *, base=None, step_dates=None) -> dict[str, Any] | None:
     outer = _message(blob, 1)
     if not outer:
         return None
@@ -1081,22 +1061,19 @@ def _decode_antigravity_turn(blob: bytes, *, aligned=False, base=None, step_date
     time_block = _message(system, 4)
     prompt, output, cache = (_varint(usage, number) for number in (2, 3, 5))
     reasoning, tool = _varint(usage, 9), _varint(usage, 10)
-    if aligned:
-        output = output or reasoning + tool
+    if not output:
+        # In v1 an explicit output retains the provider's detail fields.
+        # When those details supply output, store them only in output.
+        output = reasoning + tool
         reasoning = tool = 0
-        epoch = _protobuf_timestamp(time_block)
-        if epoch is None and step_dates:
-            epoch = step_dates.get((_message(blob, 4), _message(usage, 7)))
-        relative = _fields(system, 10, 2)
-        if epoch is None and base is not None and relative:
-            epoch = base + _varint(relative[0], 1) / 1000
-        if epoch is None and any((prompt, output, cache)):
-            return None
-    else:
-        seconds = _varint(time_block, 1)
-        if seconds <= 0:
-            return None
-        epoch = seconds + _varint(time_block, 2) / 1_000_000_000
+    epoch = _protobuf_timestamp(time_block)
+    if epoch is None and step_dates:
+        epoch = step_dates.get((_message(blob, 4), _message(usage, 7)))
+    relative = _fields(system, 10, 2)
+    if epoch is None and base is not None and relative:
+        epoch = base + _varint(relative[0], 1) / 1000
+    if epoch is None and any((prompt, output, cache)):
+        return None
     return {
         "input": prompt, "output": output, "cache": cache, "reasoning": reasoning, "tool": tool,
         "request_id": _string(usage, 11), "epoch": epoch,

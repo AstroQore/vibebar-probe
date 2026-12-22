@@ -75,7 +75,7 @@ Initial parsers may read only the configured equivalents of:
 - Claude Code: `.claude/projects/**/*.jsonl` and
   `.config/claude/projects/**/*.jsonl`.
 - AntiGravity CLI: `.gemini/antigravity-cli/conversations/*.db` (plus the
-  already documented IDE/legacy conversation roots when enabled). v2 reads
+  already documented IDE/legacy conversation roots when enabled). The probe reads
   only `gen_metadata(idx, data)`, `trajectory_metadata_blob(id, data)`, and
   `steps(metadata)` to place token records on the clock.
 - Grok CLI: `.grok/sessions/**/updates.jsonl`, with documented sibling metadata

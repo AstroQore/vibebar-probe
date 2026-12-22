@@ -83,7 +83,7 @@ v1 已冻结，在已纳管机器上继续使用原配置与 outbox。
 
 探针会预告未来的 UTC 整点，并在宽限期内继续发送 v1 用量，以补齐晚写入的记录。v1 已不可用时，可用 `migrate --from-hour` 指定整点；若选择过去的小时，命令会先检查本地日志。
 
-v2 读取 AntiGravity 相对时间和逐请求缓存量。Grok 只计完成的 turn，v1 过去计入的上下文总量不会进入 v2。部分文件未读成功时可查看 `incomplete_sources`。已安装探针在 v1 模式下沿用原解析规则。
+v1 和 v2 都读取 AntiGravity 相对时间和逐请求缓存量。v1 会用新批次补传恢复的用量，并用同一事件键更正旧值。Grok 的上下文总量不会进入 v2；Grok、Claude 和 Codex 的 v1 解析规则保持原样。部分文件未读成功时可查看 `incomplete_sources`。
 
 ## 多工作区
 

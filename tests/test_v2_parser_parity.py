@@ -42,14 +42,14 @@ class ParserParityTests(unittest.TestCase):
     def test_antigravity_clock_precedence_and_zero_output(self):
         dates = {(b"step", b"message"): EPOCH + 9}
         self.assertEqual(_decode_antigravity_turn(turn(absolute=EPOCH + 1),
-                         aligned=True, base=EPOCH, step_dates=dates)["epoch"], EPOCH + 1)
-        self.assertEqual(_decode_antigravity_turn(turn(), aligned=True, base=EPOCH,
+                         base=EPOCH, step_dates=dates)["epoch"], EPOCH + 1)
+        self.assertEqual(_decode_antigravity_turn(turn(), base=EPOCH,
                          step_dates=dates)["epoch"], EPOCH + 9)
-        decoded = _decode_antigravity_turn(turn(), aligned=True, base=EPOCH)
+        decoded = _decode_antigravity_turn(turn(), base=EPOCH)
         self.assertEqual((decoded["epoch"], decoded["output"]), (EPOCH + 2, 5))
-        self.assertIsNone(_decode_antigravity_turn(turn(), aligned=True))
+        self.assertIsNone(_decode_antigravity_turn(turn()))
         zero = f(1, f(4, f(2, 0)))
-        self.assertEqual(_decode_antigravity_turn(zero, aligned=True)["output"], 0)
+        self.assertEqual(_decode_antigravity_turn(zero)["output"], 0)
 
     def test_antigravity_wal_partial_database_and_nonmonotonic_cache(self):
         directory = self.root / ".gemini/antigravity-cli/conversations"
@@ -86,6 +86,10 @@ class ParserParityTests(unittest.TestCase):
                 self.assertEqual(second.statuses["antigravity"], "ok")
                 self.assertEqual(second.incomplete_sources["antigravity"], 1)
                 self.assertEqual(local.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 3)
+                legacy = self.scan(v2=False)
+                self.assertEqual(legacy.statuses["antigravity"], "ok")
+                self.assertEqual(legacy.incomplete_sources["antigravity"], 1)
+                self.assertEqual(sorted(fact.cache_read_tokens for fact in legacy.facts), [5, 9])
 
     @staticmethod
     def grok_row(at, name, count=12):

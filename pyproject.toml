@@ -9,7 +9,7 @@ description = "Outbound-only encrypted usage probe for Vibe Bar"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
-dependencies = ["cryptography>=42,<47"]
+dependencies = ["cryptography>=49,<50"]
 
 [project.scripts]
 vibebar-probe = "vibebar_probe.cli:main"

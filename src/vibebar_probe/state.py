@@ -205,8 +205,8 @@ class ProbeState:
         current = int(time.time()) if now is None else now
         with self.connection:
             rows = self.connection.execute(
-                """SELECT operation_key, operation_json FROM operations
-                   WHERE queued_sequence IS NULL ORDER BY observed_at, operation_key LIMIT 5000"""
+                """SELECT operation_key, operation_json, length(CAST(operation_json AS BLOB)) AS byte_count
+                   FROM operations WHERE queued_sequence IS NULL ORDER BY observed_at, operation_key LIMIT 5000"""
             ).fetchall()
             last_status = int(self._metadata("last_status_batch_at", "0"))
             if not rows and not force_heartbeat and current - last_status < 300:
@@ -218,6 +218,15 @@ class ProbeState:
                 ).fetchone()[0]
             )
             selected_rows = rows
+            # AES-GCM preserves the plaintext length before its tag, and the
+            # ciphertext is base64. Skip candidates whose facts alone cannot
+            # fit. Keep the final envelope check and the same prefix-halving
+            # rule for payload metadata and wire overhead.
+            while len(selected_rows) > 1:
+                operation_bytes = sum(row["byte_count"] for row in selected_rows)
+                if 4 * ((operation_bytes + 2) // 3) <= MAX_ENVELOPE_BYTES:
+                    break
+                selected_rows = selected_rows[: len(selected_rows) // 2]
             while True:
                 payload = {
                     "schema": 1,

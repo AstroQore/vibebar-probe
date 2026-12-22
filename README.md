@@ -104,7 +104,11 @@ through a grace period to catch late arrivals. If v1 is unavailable,
 `migrate --from-hour` selects a boundary and checks local files before a
 past-hour backfill.
 
-V2 reads AntiGravity relative clocks and per-request cache counts, and counts only completed Grok turns. Context-size totals were historically counted by v1. See the protocol guide for incomplete-source diagnostics and the remaining Codex differences. Existing v1 uploads retain their original parsing rules.
+Both modes read AntiGravity relative clocks and per-request cache counts.
+On v1, recovered events and corrections enter new batches with the same
+event keys for existing facts. v2 counts completed Grok turns and omits
+context-size totals, which v1 historically counted. The v1 Grok, Claude,
+and Codex parsers retain their existing rules.
 
 ## Multiple workspaces
 
