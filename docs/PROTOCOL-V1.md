@@ -1,5 +1,8 @@
 # VibeBar Sync protocol v1 draft
 
+> 已冻结，仅有限兼容。 Frozen for existing enrollments.
+
+
 This document defines the cross-platform semantic contract for Probe, Core,
 relay, iOS, and Web implementations. Cryptographic framing must use reviewed
 libraries and shared golden vectors.

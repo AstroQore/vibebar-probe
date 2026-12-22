@@ -29,6 +29,9 @@ class UsageFact:
     service_tier: str | None = None
     accounting: str = "exact"
     parser_version: int = 1
+    portable_id: str | None = None
+    session_pseudonym: str | None = None
+    cache_creation_1h_tokens: int = 0
 
     def __post_init__(self) -> None:
         token_counts = (

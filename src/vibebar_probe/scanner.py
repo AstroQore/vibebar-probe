@@ -6,7 +6,8 @@ import json
 import logging
 import os
 import sqlite3
-from dataclasses import dataclass
+from collections import defaultdict, deque
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from stat import S_ISREG
@@ -16,6 +17,8 @@ from urllib.parse import quote
 from .canonical import b64url, timestamp
 from .config import ProbeConfig
 from .models import ScanResult, SourceObservation, UsageFact
+from .v2.payloads import IDENTITIES
+from .v2.usage import usage_id
 
 
 logger = logging.getLogger(__name__)
@@ -175,8 +178,11 @@ class UsageScanner:
         config: ProbeConfig,
         identifier_secret: bytes,
         generation: GenerationResolver,
+        *,
+        v2: bool = False,
     ) -> None:
         self.config = config
+        self.v2 = v2
         self.secret = identifier_secret
         self.generation = generation
         self.home = Path(config.home_directory).resolve()
@@ -201,6 +207,17 @@ class UsageScanner:
                 statuses[tool] = "error"
         return ScanResult(tuple(facts), tuple(sources), statuses)
 
+    def _session(self, tool: str, native: object, source: SourceObservation) -> str:
+        if isinstance(native, str) and native:
+            return opaque_key(self.secret, "session", tool, native)
+        return opaque_key(self.secret, "session-file", tool, source.file_identity)
+
+    @staticmethod
+    def _native_id(harness: str, **native: object) -> str | None:
+        return usage_id(IDENTITIES, harness, {
+            key: value for key, value in native.items() if isinstance(value, str) and value
+        })
+
     def _scan_codex(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
         roots = [self.home / ".codex/sessions", self.home / ".codex/archived_sessions"]
         files = sorted({path for root in roots for path in _regular_files(root, suffix=".jsonl")})
@@ -215,6 +232,8 @@ class UsageScanner:
             previous: tuple[int, int, int] | None = None
             mtime = path.stat().st_mtime
             file_facts: list[UsageFact] = []
+            responses: list[UsageFact] = []
+            session = self._session('codex', None, source)
             try:
                 for offset, obj in _jsonl(path):
                     payload = obj.get("payload")
@@ -228,6 +247,25 @@ class UsageScanner:
                                 model = candidate
                     if isinstance(obj.get("model"), str):
                         model = obj["model"]
+                    if self.v2 and isinstance(payload, dict):
+                        if obj.get("type") == "session_meta":
+                            session = self._session("codex", payload.get("id"), source)
+                        if obj.get("type") == "token_usage_record" and isinstance(payload.get("usage"), dict):
+                            counts = payload["usage"]
+                            prompt = _int(counts.get("input_tokens"))
+                            cached = min(prompt, _int(counts.get("cached_input_tokens", counts.get("cache_read_input_tokens"))))
+                            output = _int(counts.get("output_tokens"))
+                            if prompt or output:
+                                responses.append(UsageFact(
+                                    source.source_key, generation,
+                                    opaque_key(self.secret, "event", source.source_key, generation, offset),
+                                    "codex", _date(obj.get("timestamp"), mtime), observed, model,
+                                    input_tokens=prompt - cached, output_tokens=output,
+                                    cache_read_tokens=cached, session_pseudonym=session,
+                                    portable_id=self._native_id("codex", response_id=payload.get("response_id")),
+                                    service_tier=self.config.codex_service_tier,
+                                ))
+                            continue
                     if obj.get("type") != "event_msg" or not isinstance(payload, dict):
                         continue
                     if payload.get("type") != "token_count" or not isinstance(payload.get("info"), dict):
@@ -273,13 +311,31 @@ class UsageScanner:
                             cache_read_tokens=delta[1],
                             service_tier=self.config.codex_service_tier,
                             accounting="cumulative_delta",
+                            session_pseudonym=session if self.v2 else None,
                         )
                     )
             except ParserError as error:
                 _skip_source("codex", source, error)
                 continue
+            if responses:
+                by_counts = defaultdict(deque)
+                for index, fact in enumerate(responses):
+                    by_counts[self._codex_counts(fact)].append(index)
+                for fact in file_facts:
+                    matching = by_counts[self._codex_counts(fact)]
+                    if matching:
+                        index = matching.popleft()
+                        # Replace a legacy observation if the native record appeared later.
+                        responses[index] = replace(responses[index], event_key=fact.event_key)
+                    else:
+                        responses.append(fact)
+                file_facts = responses
             facts.extend(file_facts)
         return facts, sources, "ok" if files else "absent"
+
+    @staticmethod
+    def _codex_counts(fact: UsageFact) -> tuple[int, int, int]:
+        return fact.input_tokens, fact.cache_read_tokens, fact.output_tokens
 
     def _scan_claude(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
         roots = [self.home / ".claude/projects", self.home / ".config/claude/projects"]
@@ -337,6 +393,11 @@ class UsageScanner:
                         cache_creation_tokens=cache_create,
                         service_tier=tier if isinstance(tier, str) else None,
                         accounting="exact",
+                        portable_id=self._native_id("claudeCode", message_id=message_id, request_id=request_id) if self.v2 else None,
+                        session_pseudonym=self._session("claude", session_id, source) if self.v2 else None,
+                        cache_creation_1h_tokens=min(cache_create, _int(
+                            (usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens")
+                        )) if self.v2 and isinstance(usage.get("cache_creation"), dict) else 0,
                     )
                     candidate = _ClaudeCandidate(
                         fact=fact,
@@ -383,8 +444,11 @@ class UsageScanner:
             try:
                 fallback_model = self._grok_session_model(path.parent) or "grok-build"
                 timeline = self._grok_timeline(path.parent)
+                native_facts = []
                 for offset, obj in _jsonl(path):
                     params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
+                    if self.v2:
+                        native_facts.extend(self._grok_native(obj, params, source, generation, offset, observed, mtime))
                     meta = obj.get("_meta") if isinstance(obj.get("_meta"), dict) else params.get("_meta")
                     if not isinstance(meta, dict) or "totalTokens" not in meta:
                         continue
@@ -399,6 +463,9 @@ class UsageScanner:
                     snapshots.append((epoch, offset, total, model))
             except ParserError as error:
                 _skip_source("grok", source, error)
+                continue
+            if native_facts:
+                facts.extend(native_facts)
                 continue
             previous: int | None = None
             for epoch, offset, total, model in sorted(snapshots):
@@ -417,9 +484,40 @@ class UsageScanner:
                         model,
                         total_only_tokens=delta,
                         accounting="total_only_estimate",
+                        session_pseudonym=self._session("grok", None, source) if self.v2 else None,
                     )
                 )
         return facts, sources, "ok" if files else "absent"
+
+    def _grok_native(self, obj, params, source, generation, offset, observed, mtime):
+        update = params.get("update")
+        if not isinstance(update, dict) or update.get("sessionUpdate") != "turn_completed":
+            return
+        counts = update.get("usage")
+        rows = counts.get("modelUsage") if isinstance(counts, dict) else None
+        if not isinstance(rows, dict):
+            return
+        meta = params.get("_meta")
+        meta = meta if isinstance(meta, dict) else {}
+        raw_ms = meta.get("agentTimestampMs")
+        occurred = timestamp(_int(raw_ms) / 1000) if _int(raw_ms) else _date(obj.get("timestamp"), mtime)
+        for model, row in rows.items():
+            if not model or not isinstance(row, dict):
+                continue
+            prompt = _int(row.get("inputTokens"))
+            read = min(prompt, _int(row.get("cachedReadTokens")))
+            write = min(prompt - read, _int(row.get("cacheCreationTokens")))
+            output = _int(row.get("outputTokens"))
+            if prompt or output:
+                yield UsageFact(
+                    source.source_key, generation,
+                    opaque_key(self.secret, "event", source.source_key, generation, offset, model),
+                    "grok", occurred, observed, model,
+                    input_tokens=prompt - read - write, output_tokens=output,
+                    cache_read_tokens=read, cache_creation_tokens=write,
+                    portable_id=self._native_id("grokBuild", event_id=meta.get("eventId"), model=model),
+                    session_pseudonym=self._session("grok", params.get("sessionId"), source),
+                )
 
     def _grok_timeline(self, directory: Path) -> list[tuple[float, str]]:
         path = directory / "events.jsonl"
@@ -529,6 +627,7 @@ class UsageScanner:
                         tool_tokens=decoded["tool"],
                         accounting="exact",
                         parser_version=2,
+                        session_pseudonym=self._session("antigravity", None, source) if self.v2 else None,
                     )
                 )
         status = "ok" if files else ("unsupported" if pb_exists else "absent")

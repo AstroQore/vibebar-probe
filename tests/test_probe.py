@@ -1536,7 +1536,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_version_and_self_test_need_no_real_configuration(self) -> None:
         version = self.run_cli(["version"]).strip()
-        self.assertEqual(version, "0.2.1")
+        self.assertEqual(version, "0.3.0")
         result = json.loads(self.run_cli(["self-test"]))
         self.assertTrue(result["ok"])
         self.assertTrue(result["identity_created"])

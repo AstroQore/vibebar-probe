@@ -5,9 +5,11 @@ import getpass
 import json
 import os
 import signal
+import sqlite3
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 from .canonical import timestamp
 from .config import ProbeConfig, load_config
@@ -29,6 +31,8 @@ from .scanner import UsageScanner
 from .state import ProbeState
 from .transport import RelayClient
 from . import __version__
+from .v2 import client as v2, wire
+from .v2.local import Local, database_path, identity_lock
 
 
 # Path option, environment override, single-profile default, profile derivation.
@@ -72,11 +76,11 @@ def _shared_options() -> argparse.ArgumentParser:
 def parser() -> argparse.ArgumentParser:
     shared = _shared_options()
     result = argparse.ArgumentParser(description="Run the VibeBar usage probe", parents=[shared])
-    commands = result.add_subparsers(dest="command", required=True)
-    commands.add_parser("init-identity", parents=[shared])
-    enroll = commands.add_parser(
-        "enroll", parents=[shared], help="Consume a one-time enrollment code"
+    commands = result.add_subparsers(
+        dest="command", required=True, metavar="{join,run,run-once,status,self-test,version}"
     )
+    commands.add_parser("init-identity", parents=[shared])
+    enroll = commands.add_parser("enroll", parents=[shared])
     enroll.add_argument(
         "--code",
         help="One-time enrollment code; omit to enter it without shell-history exposure",
@@ -89,6 +93,10 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Replace an existing configuration and credential file",
     )
+    join = commands.add_parser("join", parents=[shared], help="Pair as a v2 usage writer")
+    join.add_argument("code", nargs="?", help="VB2 pairing code (omit for a private prompt)")
+    join.add_argument("--name", help="Device name to show on the approving device")
+    join.add_argument("--home-directory", help="Local home to scan")
     commands.add_parser("run-once", parents=[shared])
     commands.add_parser("run", parents=[shared])
     commands.add_parser("status", parents=[shared])
@@ -234,41 +242,98 @@ def main() -> None:
             raise SystemExit(1) from None
         print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
         return
-    if args.command == "status":
-        state = ProbeState(args.state)
+    path = database_path(args.state)
+    if args.command == "join":
+        invitation = args.code or getpass.getpass("VB2 pairing code: ")
         try:
-            print(json.dumps(state.status(), separators=(",", ":"), sort_keys=True))
-        finally:
-            state.close()
+            with identity_lock(args.state), Local(path) as local:
+                summary = v2.join(local, invitation.strip(), args.name, args.config,
+                                  announce=lambda line: print(line, flush=True),
+                                  home_directory=args.home_directory)
+        except (v2.RelayError, wire.Rejected) as error:
+            print(f"join failed: {error.code}", file=sys.stderr)
+            raise SystemExit(1) from None
+        except (OSError, ValueError, sqlite3.Error):
+            print("join failed: keys_unavailable", file=sys.stderr)
+            raise SystemExit(1) from None
+        except KeyboardInterrupt:
+            raise SystemExit(130) from None
+        print(json.dumps(summary, sort_keys=True))
         return
-    config = load_config(args.config)
-    state = ProbeState(args.state)
-    # Armed only when enrollment left both a control URL and a control token
-    # behind; an older probe simply never polls.
+    if args.command == "status":
+        if path.exists() or path.is_symlink():
+            summary = v2.read_status(args.state)
+        else:
+            state = ProbeState(args.state)
+            try:
+                summary = dict(state.status(), protocol_version=None, device_id=None,
+                               roster_version=None, last_commit_at=None, state="not_configured")
+                if Path(args.config).exists():
+                    summary["protocol_version"] = 1
+                    try:
+                        summary["device_id"] = load_config(args.config).device_id
+                        load_identity(args.identity)
+                        summary["state"] = "current"
+                    except (OSError, ValueError, KeyError):
+                        summary["state"] = "keys_unavailable"
+            finally:
+                state.close()
+        print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
+        return
+    _run(args, path)
+
+
+def _run(args, path):
+    running, warned = True, False
     follower = CoreKeyFollower(args.config)
-    try:
-        if args.command == "run-once":
-            _, summary = _cycle(config, args.identity, state, follower)
-            print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
-            return
-        running = True
 
-        def stop(_signum: int, _frame: object) -> None:
-            nonlocal running
-            running = False
+    def stop(_signum, _frame):
+        nonlocal running
+        running = False
 
+    if args.command == "run":
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
-        while running:
-            # A rotation adopted mid-cycle has to survive into the next one,
-            # so the loop carries the configuration the cycle handed back.
-            config, summary = _cycle(config, args.identity, state, follower)
-            print(json.dumps(summary, separators=(",", ":"), sort_keys=True), flush=True)
-            deadline = time.monotonic() + config.scan_interval_seconds
-            while running and time.monotonic() < deadline:
-                time.sleep(min(1, max(0, deadline - time.monotonic())))
-    finally:
-        state.close()
+    while running:
+        started = time.monotonic()
+        interval = 60
+        summary = {"state": "not_configured", "protocol_version": None}
+        try:
+            with identity_lock(args.state):
+                allow_v1 = True
+                if path.exists() or path.is_symlink():
+                    with Local(path) as local:
+                        summary = v2.status(local)
+                        if local.get("joined"):
+                            summary = v2.run_cycle(local)
+                            identity = local.get("identity") or {}
+                            interval = identity.get("settings", {}).get("scan_interval_seconds", 60)
+                            allow_v1 = not local.get("last_commit") and not local.get("cutover_pending")
+                if allow_v1 and Path(args.config).exists():
+                    if not warned:
+                        print("v1 已冻结，请用 join 迁移", file=sys.stderr)
+                        warned = True
+                    config = load_config(args.config)
+                    state = ProbeState(args.state)
+                    try:
+                        _, legacy = _cycle(config, args.identity, state, follower)
+                    finally:
+                        state.close()
+                    interval = min(interval, config.scan_interval_seconds) if path.exists() else config.scan_interval_seconds
+                    if summary["protocol_version"] == 2:
+                        summary["v1"] = legacy
+                    else:
+                        summary = dict(legacy, protocol_version=1)
+        except wire.Rejected as error:
+            summary = dict(summary, state=error.code)
+        except (OSError, ValueError, KeyError, sqlite3.Error):
+            summary = dict(summary, state="keys_unavailable")
+        print(json.dumps(summary, separators=(",", ":"), sort_keys=True), flush=True)
+        if args.command == "run-once":
+            return
+        deadline = started + interval
+        while running and time.monotonic() < deadline:
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
 
 
 if __name__ == "__main__":

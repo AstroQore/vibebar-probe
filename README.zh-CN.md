@@ -4,9 +4,8 @@
 它是普通守护进程，不是 AI agent：在产生 CLI 日志的机器上解析 token 元数据，
 只向 Vibe Bar 主机回报经过规范化、去内容化并加密的用量事实。
 
-> 当前状态：Linux x86-64 服务已通过官方 Relay 与 macOS Core 端到端运行。
-> `0.2.x` 开始提供单文件可执行程序以及带校验、回滚的安装/更新工具；源码安装
-> 仅用于开发。
+> 从 `0.3.0` 起，新探针通过设备同步 v2 以 writer 身份加入工作区。
+> 已纳管的 v1 探针可以继续运行，直到迁移。
 
 ## 产品边界
 
@@ -23,11 +22,11 @@
 文件，先校验再解压安装：
 
 ```sh
-gh release download v0.2.1 --repo AstroQore/vibebar-probe \
-  --pattern 'vibebar-probe-0.2.1-linux-x86_64.tar.gz*'
-sha256sum -c vibebar-probe-0.2.1-linux-x86_64.tar.gz.sha256
-tar -xzf vibebar-probe-0.2.1-linux-x86_64.tar.gz
-cd vibebar-probe-0.2.1-linux-x86_64
+gh release download v0.3.0 --repo AstroQore/vibebar-probe \
+  --pattern 'vibebar-probe-0.3.0-linux-x86_64.tar.gz*'
+sha256sum -c vibebar-probe-0.3.0-linux-x86_64.tar.gz.sha256
+tar -xzf vibebar-probe-0.3.0-linux-x86_64.tar.gz
+cd vibebar-probe-0.3.0-linux-x86_64
 sudo ./install.sh                  # 默认观察 /root
 # 或：sudo ./install.sh --observe-user example
 ```
@@ -36,14 +35,11 @@ sudo ./install.sh                  # 默认观察 /root
 `/opt/vibebar-probe/releases/`，`current` 软链原子切换；配置与状态始终独立存放
 在 `/etc/vibebar-probe` 和 `/var/lib/vibebar-probe`。
 
-在 Vibe Bar 控制台创建一次性 Probe 码后执行纳管。CLI 会安全提示输入码，不会把
-它写入 shell 历史：
+在已加入 v2 的 Mac 上创建配对码。在探针机器上运行下面的命令，将码粘贴到
+私密提示中，核对双方的六位校验数后在 Mac 上批准 writer：
 
 ```sh
-sudo /opt/vibebar-probe/current/vibebar-probe enroll \
-  --control-url https://vibebar.aqor.io \
-  --home-directory /root \
-  --alias "My server"
+sudo /opt/vibebar-probe/current/vibebar-probe join --name "Build server"
 sudo systemctl enable --now vibebar-probe.service
 sudo systemctl status --no-pager vibebar-probe.service
 sudo /opt/vibebar-probe/current/vibebar-probe status
@@ -75,61 +71,13 @@ python3 -m venv .venv
 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
 ```
 
-守护进程不开放入站端口。`vibebar-probe init-identity` 创建 mode-0600 的
-P-256 身份；`run-once` 执行一次扫描/上传，`run` 持续重试持久化 outbox。
+守护进程不开放入站端口。`run-once` 执行一次扫描和上传，`run` 还会发布
+设备心跳并重试待发提交。
 
-## 纳管
+## 加入与迁移
 
-工作区管理员在 Vibe Bar 控制台签发一次性纳管码，然后在被采集机器上执行：
-
-```sh
-vibebar-probe enroll \
-  --control-url https://control.example.invalid \
-  --alias "Example build server"
-```
-
-省略 `--code` 时，`enroll` 会安全提示输入；随后在身份文件缺失时先创建身份，
-用纳管码换取设备凭据，再写出
-`credential.json` 和配置文件（两者都是 mode 0600，与 `--config` 指定的路径
-同目录）。未加 `--force` 时拒绝覆盖已有文件；打印的 JSON 摘要既不含
-relay bearer token，也不含 control token。`--control-url` 必须是 HTTPS；仅当
-`http://` 指向回环主机（`127.0.0.0/8`、`::1` 或 `localhost`）时才允许用于本地
-测试；工作区必须已有活跃 Core 才能纳管探针。
-
-## 自动跟随 Core 轮换
-
-探针只面向一个收件人加密：工作区当前活跃的 Core。吊销该 Core 并纳管新 Core
-会同时改变收件公钥、epoch 和 key id。仍持有旧值的探针会继续产出新 Core 视为
-"已被取代"而跳过的批次——在逐台手工改写 `config.json` 之前，工作区一直没有
-数据。
-
-因此纳管时还会把 **control token** 写入 `credential.json`，把 `control_url`
-写入 `config.json`。两者齐备时，探针最多每 `core_key_refresh_seconds`
-（默认 300 秒）向 Control API 查询一次当前 Core 密钥，因此一次轮换大约 5 分钟
-内被感知。返回值与本地不同时，探针原子改写 `config.json`、保持 mode 0600，
-并从该轮次起改用新密钥加密。`enroll` 摘要里的 `"auto_follow"` 表明这对配置
-是否已下发。
-
-这个答案只来自经 TLS、携带设备自身 token 的 Control API，绝不来自 relay。
-relay 被刻意设计成零知识存储；如果它能下发"新的 core public key"，一个被攻陷
-的 relay 就能把后续全部密文改投到自己掌握的密钥上。
-
-自动跟随永远不会让探针停摆。轮询失败、Control API 不可达、工作区暂时没有 Core
-（`409 no_active_core`）、设备已被吊销（`403 device_revoked`，随后退避 1 小时）
-——这些都保持当前配置不变，本轮次照常继续。
-
-已经排在 outbox 里的批次是用旧 Core 密钥封装的，它们原样保留：relay 只接受
-恰好等于 `last_sequence + 1` 的生产者序号，丢弃或重新编号待发批次会永久卡死
-整条流。这些批次照常上传、由新 Core 跳过；而它们背后规范化后的事实会被重新
-入队、用新密钥重发——这同时把新 Core 本来无法解密的历史数据也补齐了。
-
-这两个字段都是可选的。在该能力上线之前纳管的探针行为完全不变，只是不会自动
-跟随轮换，直到运维补上控制面签发的 token 并重启服务。
-
-随仓库提供的 systemd 单元为此加了 `ReadWritePaths=/etc/vibebar-probe`。
-`ProtectSystem=strict` 会把 `/etc` 挂成只读，`ConfigurationDirectory=` 并不能
-解除该限制；缺少这条例外时改写会失败，探针仍旧使用被吊销的密钥——虽有日志，
-但数据依然是空的。若自行修改单元文件，请保留该路径可写。
+参见 [设备同步 v2](docs/PROTOCOL-V2.md)，包含自建 Relay、迁移、状态和用量限制。
+v1 已冻结，在已纳管机器上继续使用原配置与 outbox。
 
 ## 多工作区
 
@@ -138,9 +86,7 @@ relay 被刻意设计成零知识存储；如果它能下发"新的 core public 
 互不相同。
 
 ```sh
-vibebar-probe enroll --profile team2 \
-  --code VB-XXXXX-XXXXX \
-  --control-url https://control.example.invalid
+vibebar-probe join --profile team2 --name "Build server"
 sudo systemctl enable --now vibebar-probe@team2
 ```
 
@@ -160,7 +106,8 @@ profile 推导。
 ## 设计文档
 
 - [架构](docs/ARCHITECTURE.md)
-- [v1 协议草案](docs/PROTOCOL-V1.md)
+- [设备同步 v2](docs/PROTOCOL-V2.md)
+- [已冻结的 v1 协议](docs/PROTOCOL-V1.md)
 - [安全与隐私](docs/SECURITY.md)
 - [独立仓库决策](docs/ADR-0001-SEPARATE-REPOSITORY.md)
 

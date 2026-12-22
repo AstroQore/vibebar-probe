@@ -8,7 +8,9 @@ Bar. This file is the source of truth for future coding agents.
 1. The probe never calls an AI model or provider chat/completions endpoint.
 2. Raw prompts, responses, thinking blocks, tool payloads, working directory
    names, account emails, provider credentials, cookies, OAuth tokens, and raw
-   session identifiers never leave the observed machine.
+   session identifiers never leave the observed machine. In v2, usage
+   `project` is always null, `s` is a local keyed pseudonym, and a portable
+   usage event `id` is the protocol hash of allowlisted native identifiers.
 3. Parsers use an explicit path and field allowlist. They do not recursively
    inspect a home directory looking for useful data.
 4. Session logs and provider-owned files are read-only inputs. Probe state is
@@ -37,15 +39,20 @@ Bar. This file is the source of truth for future coding agents.
 
 - Python 3.10+ with only `cryptography` as a third-party runtime dependency.
 - `scanner.py`: normalized facts, allowlisted parsers, and source generations.
-- `state.py`: SQLite fact ledger and durable encrypted outbox.
+- `v2/`: protocol framing, pairing, pinned roster feed, usage and device
+  payloads, and a private SQLite ledger for exact retries and bucket digest
+  entries. Obtain the per-profile identity lock before pairing or publishing.
+- `state.py`: legacy v1 SQLite fact ledger and durable encrypted outbox.
 - `crypto.py` / `transport.py`: protocol framing and outbound HTTPS upload.
 - `core_key.py`: polls the Control API for the workspace's current Core
   recipient key and rewrites `config.json` atomically when it rotates. Never
   raises into the run loop — a failed poll keeps the current key.
-- `cli.py`: identity initialization, one-shot collection, and daemon entry point.
+- `cli.py`: v2 join and status, one-shot collection, daemon, and v1 compatibility.
 - No shelling out to the provider CLIs during normal collection.
 
-## Outbox and producer sequence
+## v1 outbox and producer sequence
+
+Cutover to v2 also preserves every existing v1 sequence and outbox row.
 
 The relay accepts an ingest batch only at exactly `last_sequence + 1` for a
 `(workspace, producer, stream)`, and refuses a sequence it already holds unless
