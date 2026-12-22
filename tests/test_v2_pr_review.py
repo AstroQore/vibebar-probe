@@ -10,6 +10,8 @@ from uuid import uuid4
 import sqlite3
 
 from vibebar_probe.scanner import UsageScanner
+from vibebar_probe import cli
+from vibebar_probe.models import ScanResult
 from vibebar_probe.state import ProbeState
 from vibebar_probe.v2 import client, handshake, wire
 from vibebar_probe.v2.local import Local
@@ -49,7 +51,7 @@ class WriterReviewTests(unittest.TestCase):
             with patch.object(client, "clock", return_value=client.hour_start("2030-01-01T14:00:00Z")):
                 with self.assertRaises(wire.Rejected):
                     client.join(local, invite(), None, config)
-            self.assertEqual(local.get("migration_usage_floor"), "2030-01-01T14:00:00Z")
+            self.assertEqual(local.get("migration_usage_floor"), "2030-01-01T12:00:00Z")
             self.assertEqual(local.get("identity")["settings"]["prior"], prior)
             self.assertEqual(local.get("migration_plan"), saved_plan)
 
@@ -160,3 +162,159 @@ class WriterReviewTests(unittest.TestCase):
             self.assertFalse(result["legacy_retired"])
             writer.return_value.send.assert_not_called()
             self.assertIsNone(local.db.execute("SELECT 1 FROM pending").fetchone())
+
+
+    def test_rejoin_floor_recovers_ambiguous_and_changed_hours(self):
+        h = "2030-01-01T12:00:00Z"
+        with Local(self.root / "writer.sqlite") as local:
+            self.assertEqual(client.rejoin_floor(local, h), h)
+            with local.db:
+                local.set("last_usage_hour", "2030-01-01T16:00:00Z")
+                local.db.execute("INSERT INTO pending VALUES ('usage', ?, ?)", (
+                    b"{}", wire.canonical([["id", {"hour": "2030-01-01T13:00:00Z"}]])))
+            self.assertEqual(client.rejoin_floor(local, h), "2030-01-01T13:00:00Z")
+            with local.db:
+                local.set("usage_pending_uncertain", False)
+            with patch.object(local, "changed_usage", return_value=iter([
+                ("-/codex/2030-01-01T14/0", None, 0),
+            ])):
+                self.assertEqual(client.rejoin_floor(local, h), "2030-01-01T14:00:00Z")
+
+    def test_missing_ledger_and_report_only_scan_counts(self):
+        h = "2030-01-01T12:00:00Z"
+        scan = ScanResult((), (), {}, skipped_events=9, inherited_events=6)
+        path = self.root / "legacy.sqlite"
+        self.assertFalse(client.legacy_file_check(path, h, scan)["possible_gap"])
+        legacy = ProbeState(str(path))
+        legacy.close()
+        self.assertFalse(client.legacy_file_check(path, h, scan)["possible_gap"])
+        path.write_bytes(b"damaged")
+        self.assertTrue(client.legacy_file_check(path, h, scan)["ledger_unreadable"])
+
+    def test_expired_known_unsent_plan_reschedules_but_ambiguous_does_not(self):
+        with Local(self.root / "writer.sqlite") as local:
+            h = "2030-01-01T12:00:00Z"
+            plan = {"hour": h, "mode": "scheduled"}
+            with local.db:
+                local.set("migration_plan", plan)
+                local.set("device_pending_sent", True)
+            with patch.object(client, "clock", return_value=client.hour_start(h)):
+                client.refresh_unsent_hour(local)
+                self.assertEqual(local.get("migration_plan"), plan)
+                with local.db:
+                    local.set("device_pending_rejected", True)
+                client.refresh_unsent_hour(local)
+                self.assertEqual(local.get("migration_plan")["hour"], "2030-01-01T14:00:00Z")
+
+    def test_legacy_drain_requires_three_rounds_and_ten_monotonic_minutes(self):
+        drain = cli.LegacyDrain()
+        with patch.object(cli.time, "monotonic", side_effect=[0, 300, 599, 600, 900, 1800]):
+            self.assertFalse(drain.confirm("hour", True))
+            self.assertFalse(drain.confirm("hour", True))
+            self.assertFalse(drain.confirm("hour", True))
+            self.assertTrue(drain.confirm("hour", True))
+            self.assertFalse(drain.confirm("hour", False))
+            self.assertFalse(drain.confirm("hour", True))
+            self.assertFalse(cli.LegacyDrain().confirm("hour", True))
+
+    def test_marker_retry_gateway_errors_preserve_ambiguity(self):
+        with Local(self.root / "writer.sqlite") as local:
+            writer = client.Writer.__new__(client.Writer)
+            writer.local, writer.identity, writer.relay = local, {}, None
+            raw = wire.canonical({"head": {}, "records": []})
+            with local.db:
+                local.db.execute("INSERT INTO pending VALUES ('device', ?, ?)", (
+                    raw, wire.canonical([["device", {"replaces": {"hour": "2030-01-01T12:00:00Z"}}]])))
+                local.set("device_pending_sent", True)
+            for status in (400, 403, 404, 410):
+                with patch.object(client, "workspace_request", side_effect=client.RelayError(status, {})):
+                    with self.assertRaises(client.RelayError):
+                        writer.send("device")
+                self.assertFalse(local.get("device_pending_rejected"))
+                self.assertEqual(local.db.execute("SELECT raw FROM pending").fetchone()[0], raw)
+
+    def test_manual_future_hour_is_rejected_without_v1(self):
+        with Local(self.root / "writer.sqlite") as local:
+            with local.db:
+                local.set("identity", {"settings": {"prior": "synthetic"}})
+                local.set("joined", "synthetic")
+                local.set("legacy_retired", True)
+            with patch.object(client, "clock", return_value=client.hour_start("2030-01-01T12:00:00Z")):
+                with self.assertRaisesRegex(wire.Rejected, "migration_future_without_v1"):
+                    client.set_manual_hour(local, self.root / "absent", "2030-01-01T13:00:00Z")
+
+
+    def test_wall_jump_cannot_bypass_daemon_monotonic_deadline(self):
+        drain = cli.LegacyDrain()
+        with patch.object(client, "clock", side_effect=[1000, 20000]), patch.object(
+            cli.time, "monotonic", side_effect=[0, 1, 300, 601, 7000]
+        ):
+            self.assertFalse(drain.confirm("plan", False, deadline=8000))
+            for _ in range(4):
+                self.assertFalse(drain.confirm("plan", True, deadline=8000))
+
+    def test_other_workspace_discards_old_plan_and_schedules_again(self):
+        workspace, prior = str(uuid4()), str(uuid4())
+        code = handshake.invite_text(workspace=workspace, pairing_id=uuid4().bytes, secret=bytes(16),
+            genesis_hash=wire.b64(bytes(32)), relay="http://127.0.0.1:1")
+        config = self.root / "config.json"
+        config.write_text(json.dumps({"schema": 1, "device_id": prior}))
+        with Local(self.root / "writer.sqlite") as local:
+            with local.db:
+                local.set("identity", {"pairing": "old", "workspace": str(uuid4()), "settings": {"prior": prior}})
+                local.set("joined", str(uuid4()))
+                local.set("status", "revoked")
+                local.set("legacy_retired", True)
+                local.set("migration_plan", {"hour": "2030-01-01T10:00:00Z", "mode": "scheduled"})
+            accept = {"device": str(uuid4()), "roster": 1}
+            pin = SimpleNamespace(history={1: {"version": 1}}, latest={"version": 1})
+            with patch.object(client.Relay, "request"), patch.object(client, "follow"), patch.object(
+                client.handshake, "open_slot", return_value=accept
+            ), patch.object(client.handshake, "accept_pairing", return_value=(pin, {})), patch.object(
+                client, "require_writer"
+            ), patch.object(client, "clock", return_value=client.hour_start("2030-01-01T12:00:00Z")):
+                result = client.join(local, code, None, config, announce=lambda _: None, legacy_available=lambda: True)
+            self.assertEqual(result["migration_hour"], "2030-01-01T14:00:00Z")
+            self.assertFalse(result["legacy_retired"])
+
+    def test_device_paths_use_same_marker_through_retry_and_rebuild(self):
+        from vibebar_probe.v2 import records, roster
+
+        vectors = Path(__file__).parent / "vectors/v2/roster.json"
+        vector = json.loads(vectors.read_text())
+        with Local(self.root / "writer.sqlite") as local:
+            writer = client.Writer.__new__(client.Writer)
+            writer.local, writer.secret, writer.relay = local, bytes(32), None
+            writer.pin = roster.RosterPin(vector["genesis_hash"])
+            writer.pin.observe(vector["chain"]["genesis"])
+            workspace = writer.pin.latest["workspace"]
+            writer.identity = {"workspace": workspace, "settings": {"prior": str(uuid4())}, "name": "Synthetic"}
+            writer.device, writer.signing = str(uuid4()), client.private(client.scalar())
+            h = "2030-01-01T12:00:00Z"
+            expected = {"via": writer.identity["settings"]["prior"], "hour": h}
+            with local.db:
+                local.set("migration_plan", {"hour": h, "mode": "scheduled"})
+            observed = []
+            def receipt(_relay, _identity, _method, _route, raw):
+                body = wire.parse(raw)
+                payload = wire.parse(local.db.execute("SELECT plaintext FROM pending").fetchone()[0])[0][1]
+                observed.append((raw, payload["replaces"]))
+                if len(observed) == 1:
+                    raise client.RelayError(507, {})
+                if len(observed) == 3:
+                    raise client.RelayError(409, {"error": "stale_generation"})
+                return {"head": body["head"]["head"], "hash": records.head_hash(body["head"])}
+            original = roster.generations
+            generation = original(writer.pin.latest)
+            def rotate():
+                generation["device"].append(generation["device"][-1])
+            with patch.object(client, "workspace_request", side_effect=receipt), patch.object(
+                roster, "generations", return_value=generation
+            ), patch.object(writer, "sync", side_effect=rotate):
+                self.assertFalse(writer.heartbeat({}, 123))
+                self.assertTrue(writer.service_heartbeat({}, force=True))
+                self.assertFalse(writer.heartbeat({}, 124))
+                self.assertTrue(writer.service_heartbeat({}, force=True))
+            self.assertEqual([marker for _, marker in observed], [expected] * 4)
+            self.assertEqual(observed[0][0], observed[1][0])
+            self.assertNotEqual(observed[2][0], observed[3][0])

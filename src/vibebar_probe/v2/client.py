@@ -196,7 +196,7 @@ def legacy_file_check(state_path, hour, snapshot):
               "unknown_source_events": 0, "grok_total_only": 0, "other_total_only": 0,
               "v2_skipped_events": snapshot.skipped_events,
               "v2_inherited_history": snapshot.inherited_events,
-              "v2_truncated_fields": snapshot.truncated_fields, "ledger_unreadable": False}
+              "v2_truncated_fields": snapshot.truncated_fields, "ledger_unreadable": False, "ledger_absent": False}
     report["v2_grok_total_only"] = sum(
         fact.tool == "grok" and fact.total_only_tokens is not None and _parse_timestamp(fact.occurred_at) >= start
         for fact in snapshot.facts
@@ -207,7 +207,15 @@ def legacy_file_check(state_path, hour, snapshot):
     )
     required = {}
     try:
-        with sqlite_read(Path(state_path)) as state, state.db:
+        path = Path(state_path)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            report["ledger_absent"] = True
+        if report["ledger_absent"]:
+            report["possible_gap"] = False
+            return report
+        with sqlite_read(path) as state, state.db:
             state.db.execute("BEGIN")
             sources = {key: (identity, size, generation) for key, identity, size, generation in state.db.execute(
                 "SELECT source_key, file_identity, size, generation FROM sources"
@@ -252,7 +260,6 @@ def legacy_file_check(state_path, hour, snapshot):
     report["possible_gap"] = any(report[key] for key in (
         "ledger_unreadable", "unknown_source_events", "missing_files", "short_files",
         "grok_total_only", "other_total_only", "v2_grok_total_only", "v2_other_total_only",
-        "v2_skipped_events", "v2_inherited_history",
     ))
     return report
 
@@ -263,6 +270,7 @@ def set_manual_hour(local, state_path, hour, *, accept_gap=False, announce=print
     identity = local.get("identity") or {}
     wire.require(local.get("joined") and identity.get("settings", {}).get("prior"), "migration_override_unavailable")
     wire.require(not local.get("migration_locked") and not local.get("migration_published"), "migration_hour_immutable")
+    wire.require(hour_start(hour) <= clock() or not local.get("legacy_retired"), "migration_future_without_v1")
     writer = Writer(local)
     pending = local.db.execute("SELECT plaintext FROM pending WHERE collection = 'device'").fetchone()
     if pending and local.get("device_pending_sent") and not local.get("device_pending_rejected"):
@@ -294,6 +302,34 @@ def set_manual_hour(local, state_path, hour, *, accept_gap=False, announce=print
         local.set("legacy_retired", not keep_legacy)
         local.set("status", "migration_pending")
     return status(local)
+
+
+def rejoin_floor(local, hour):
+    last = local.get("last_usage_hour")
+    pending = local.db.execute("SELECT plaintext FROM pending WHERE collection='usage'").fetchone()
+    if pending and local.get("usage_pending_uncertain", True):
+        hours = [payload["hour"] for _, payload in wire.parse(pending[0]) if payload is not None]
+        if hours:
+            return max(hour, min(hours))
+    if last is None:
+        return hour
+    changed = (identifier.split("/")[2] + ":00:00Z" for identifier, _, _ in local.changed_usage())
+    return max(hour, min(last, min(changed, default=last)))
+
+
+def refresh_unsent_hour(local):
+    plan = local.get("migration_plan")
+    if not plan or plan.get("mode") != "scheduled" or local.get("migration_locked") or local.get("migration_published"):
+        return
+    if clock() < hour_start(plan["hour"]):
+        return
+    if local.get("device_pending_sent") and not local.get("device_pending_rejected"):
+        return
+    with local.db:
+        local.db.execute("DELETE FROM pending WHERE collection = 'device'")
+        local.set("migration_plan", plan | {"hour": future_hour(clock())})
+        local.set("device_pending_sent", False)
+        local.set("device_pending_rejected", False)
 
 
 def join(local, invitation, name, config_path, announce=print, pause=time.sleep, home_directory=None, discard_revoked=False, legacy_available=lambda: None):
@@ -343,8 +379,7 @@ def join(local, invitation, name, config_path, announce=print, pause=time.sleep,
                              "migration_initialized", "last_usage_hour"))
                 plan = local.get("migration_plan")
                 if plan and local.get("status") == "revoked":
-                    floor = local.get("last_usage_hour")
-                    local.set("migration_usage_floor", max(plan["hour"], floor or utc_hour(clock())))
+                    local.set("migration_usage_floor", rejoin_floor(local, plan["hour"]))
                     if local.get("migration_published") or (
                         not local.get("device_pending_rejected")
                         and local.db.execute("SELECT 1 FROM pending WHERE collection='device'").fetchone()
@@ -572,6 +607,7 @@ class Writer:
                                   (collection, raw, wire.canonical(items)))
             if collection == "usage":
                 self.local.set("usage_rejected_507", False)
+                self.local.set("usage_pending_uncertain", False)
 
     def send(self, collection):
         pending = self.local.db.execute("SELECT raw, plaintext FROM pending WHERE collection = ?",
@@ -594,6 +630,9 @@ class Writer:
                 self.local.set("device_pending_rejected", False)
                 if marker:
                     self.local.set("migration_marker_sent", True)
+        if collection == "usage":
+            with self.local.db:
+                self.local.set("usage_pending_uncertain", True)
         try:
             reply = workspace_request(self.relay, self.identity, "POST", "commits", raw)
         except RequestNotSent:
@@ -602,7 +641,7 @@ class Writer:
                     self.local.set("device_pending_rejected", True)
             raise
         except RelayError as exc:
-            if collection == "device" and exc.status in (400, 403, 404, 410, 507):
+            if collection == "device" and not uncertain_device and exc.status in (400, 403, 404, 410, 507):
                 with self.local.db:
                     self.local.set("device_pending_rejected", True)
             if exc.status == 409 and exc.code == "stale_generation":
@@ -628,6 +667,7 @@ class Writer:
                 if collection == "usage":
                     with self.local.db:
                         self.local.set("usage_rejected_507", True)
+                        self.local.set("usage_pending_uncertain", False)
                 return False
             raise
         wire.require(reply.get("head") == head["head"] and reply.get("hash") == records.head_hash(head),
@@ -655,6 +695,7 @@ class Writer:
                 if hours:
                     self.local.set("last_usage_hour", max(*hours, self.local.get("last_usage_hour", "")))
                 self.local.set("usage_rejected_507", False)
+                self.local.set("usage_pending_uncertain", False)
             self.local.db.execute("DELETE FROM pending WHERE collection = ?", (collection,))
         return True
 
@@ -723,6 +764,7 @@ class Writer:
 
     def cycle(self, *, marker_only=False):
         config = SimpleNamespace(**self.identity["settings"])
+        refresh_unsent_hour(self.local)
         plan = self.local.get("migration_plan")
         relay_error = None
         try:

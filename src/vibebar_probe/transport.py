@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import ssl
 import urllib.error
@@ -69,7 +70,7 @@ class RelayClient:
                 # A producer stream is strictly ordered. Never let a later
                 # sequence overtake the oldest unaccepted batch.
                 break
-            except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+            except (OSError, http.client.HTTPException, ValueError):
                 state.mark_retry(batch.sequence, "transport_error")
                 deferred += 1
                 break

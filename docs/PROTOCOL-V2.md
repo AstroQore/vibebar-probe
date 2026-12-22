@@ -36,7 +36,13 @@ late arrivals from before the boundary. Readers suppress legacy copies of
 events at or after the boundary. The default grace period is six hours. Set
 `migration_grace_seconds` in the existing configuration before pairing to
 change it. The probe retires v1 only after grace has elapsed and both the
-v1 outbox and unbatched operations have drained. After checking both sides
+v1 outbox and unbatched operations have drained. Retirement requires three
+qualifying cycles spanning at least ten minutes of monotonic time. Restarting
+the daemon restarts that confirmation. If Relay permanently rejects the
+legacy stream (including a sequence conflict), status shows `v1_stuck`
+with the HTTP reason and the probe can retire after the same grace and
+confirmation. Unsent legacy records then remain in its local outbox.
+After checking both sides
 of the boundary in Vibe Bar, retire the legacy credential.
 
 ### Select an hour when v1 is unavailable
@@ -48,7 +54,9 @@ permanently rejects the writer at join, choose the handoff hour explicitly:
 sudo vibebar-probe migrate --from-hour 2030-01-01T12:00:00Z
 ```
 
-A past hour triggers a read-only source scan. The command checks that the
+When v1 has already stopped, select the current hour or an earlier one.
+An absent v1 ledger has no delivery evidence to cover. An existing
+unreadable ledger requires explicit gap acceptance. A past hour triggers a read-only source scan. The command checks that the
 legacy files with delivered usage in the requested range are present in the
 complete scan snapshot and at least as large as at enqueue. Old batches
 without per-file snapshots use the last locally recorded file size. It

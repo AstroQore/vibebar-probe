@@ -281,7 +281,13 @@ class RelayIntegrationTests(unittest.TestCase):
                 with closing(sqlite3.connect(healthy.state)) as db, db:
                     db.execute("UPDATE outbox SET next_attempt_at = 0 WHERE delivered_at IS NULL")
                 legacy_codes[0] = 200
-                self.assertTrue(command(healthy, "run-once")[0][-1]["legacy_retired"])
+                drain = cli.LegacyDrain()
+                with patch.object(cli, "LegacyDrain", return_value=drain):
+                    # Reuse the same daemon's drain tracker across simulated cycles.
+                    for offset in (0, 300, 600):
+                        with patch.object(cli.time, "monotonic", return_value=100 + offset):
+                            retired = command(healthy, "run-once")[0][-1]["legacy_retired"]
+                        self.assertEqual(retired, offset == 600)
                 self.assertEqual(read("device", writer)[0]["replaces"], marker)
                 scenario.revoke(full, writer)
                 self.assertEqual(command(healthy, "run-once")[0][-1]["state"], "revoked")
@@ -313,11 +319,9 @@ class RelayIntegrationTests(unittest.TestCase):
                 source = pair(manual)
                 self.assertEqual(command(manual, "run-once")[0][-1]["state"], "migration_needs_hour")
                 hour = client.utc_hour(old)
-                rows, error = command(manual, "migrate", "--from-hour", hour, failure=True)
-                self.assertTrue(rows[0]["ledger_unreadable"])
-                self.assertIn("migration_gap_requires_acceptance", error)
-                rows, _ = command(manual, "migrate", "--from-hour", hour, "--accept-gap")
-                self.assertTrue(rows[0]["gap_accepted"])
+                rows, _ = command(manual, "migrate", "--from-hour", hour)
+                self.assertTrue(rows[0]["ledger_absent"])
+                self.assertFalse(rows[0]["possible_gap"])
                 self.assertEqual(command(manual, "run-once")[0][-1]["state"], "current")
                 self.assertEqual(read("device", source)[0]["replaces"], {"via": manual.prior, "hour": hour})
                 self.assertEqual([(r["hour"], [e["in"] for e in r["events"]]) for r in read("usage", source)],

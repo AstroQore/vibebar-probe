@@ -296,7 +296,8 @@ def main() -> None:
         except wire.Rejected as error:
             print(f"migrate failed: {error.code}", file=sys.stderr)
             hints = {
-                "migration_hour_immutable": "The Relay accepted the replacement marker; its hour cannot change.",
+                "migration_hour_immutable": "The replacement hour is locked by an accepted or potentially accepted marker.",
+                "migration_future_without_v1": "Choose the current or a past UTC hour because v1 is unavailable.",
                 "migration_marker_receipt_unknown": "The original marker receipt is still unknown. Retry when the Relay is reachable.",
                 "migration_gap_requires_acceptance": "Restore the reported evidence or use --accept-gap to accept the listed range.",
             }
@@ -341,7 +342,7 @@ def _legacy_status(args, *, include_outbox=True):
     return summary
 
 
-LEGACY_PERMANENT_ERRORS = {"http_401", "http_403", "http_404", "http_410"}
+LEGACY_PERMANENT_ERRORS = {"http_401", "http_403", "http_404", "http_409", "http_410"}
 
 
 def _legacy_available(args):
@@ -387,10 +388,39 @@ def _snapshot_legacy_backlog(args, local):
         pass
 
 
-def _continue_legacy(local, run_legacy):
+class LegacyDrain:
+    """Require sustained retirement eligibility within this daemon lifetime."""
+
+    def __init__(self):
+        self.first = None
+        self.rounds = 0
+        self.first_wall = None
+        self.plan = None
+        self.not_before = None
+
+    def confirm(self, plan, eligible, *, deadline=None):
+        current = time.monotonic() if eligible or deadline is not None else None
+        if self.plan != plan:
+            self.plan = plan
+            self.not_before = current + max(0, deadline - v2.clock()) if deadline is not None else None
+            self.first = None
+            self.rounds = 0
+        if not eligible or (self.not_before is not None and current < self.not_before):
+            self.first = None
+            self.first_wall = None
+            self.rounds = 0
+            return False
+        if self.first is None:
+            self.first = current
+            self.first_wall = timestamp(v2.clock())
+        self.rounds += 1
+        return self.rounds >= 3 and current - self.first >= 600
+
+
+def _continue_legacy(local, run_legacy, drain):
     identity = local.get("identity") or {}
     plan = local.get("migration_plan")
-    if (not identity.get("settings", {}).get("prior") or not plan or local.get("legacy_retired")):
+    if not identity.get("settings", {}).get("prior") or not plan or local.get("legacy_retired"):
         return
     try:
         legacy = run_legacy()
@@ -398,16 +428,22 @@ def _continue_legacy(local, run_legacy):
                    "v1_unbatched_operations": legacy["state"]["unbatched_operations"],
                    "v1_error": legacy.get("last_upload_error")}
     except wire.Rejected as exc:
+        drain.confirm(plan, False)
         backlog = dict(local.get("legacy_backlog", {}), v1_error=exc.code)
         with local.db:
             local.set("legacy_backlog", backlog)
         return
+    stuck = backlog["v1_error"] in LEGACY_PERMANENT_ERRORS
+    backlog["v1_stuck"] = stuck
+    grace = identity["settings"].get("migration_grace_seconds", v2.DEFAULT_GRACE_SECONDS)
+    elapsed = local.get("migration_published") and v2.clock() >= v2.hour_start(plan["hour"]) + grace
+    drained = (not backlog["v1_outbox_pending"] and not backlog["v1_unbatched_operations"]
+               and not any(value in ("error", "locked") for value in legacy["sources"].values()))
+    retired = drain.confirm(plan, elapsed and (drained or stuck), deadline=v2.hour_start(plan["hour"]) + grace)
+    backlog["v1_retire_candidate_at"] = drain.first_wall
     with local.db:
         local.set("legacy_backlog", backlog)
-        grace = identity["settings"].get("migration_grace_seconds", v2.DEFAULT_GRACE_SECONDS)
-        if (local.get("migration_published") and v2.clock() >= v2.hour_start(plan["hour"]) + grace
-                and not backlog["v1_outbox_pending"] and not backlog["v1_unbatched_operations"]
-                and not any(value in ("error", "locked") for value in legacy["sources"].values())):
+        if retired:
             local.set("legacy_retired", True)
             if local.get("status") == "migration_draining_v1":
                 local.set("status", "current")
@@ -416,6 +452,7 @@ def _continue_legacy(local, run_legacy):
 def _run(args, path):
     running, warned = True, False
     follower = CoreKeyFollower(args.config)
+    drain = LegacyDrain()
 
     def stop(_signum, _frame):
         nonlocal running
@@ -459,11 +496,38 @@ def _run(args, path):
                             identity = local.get("identity") or {}
                             interval = identity.get("settings", {}).get("scan_interval_seconds", 60)
                             summary = v2.status(local)
-                            v2.run_cycle(local, stopping=lambda: not running)
-                            if running:
-                                _continue_legacy(local, legacy_cycle)
-                                interval = min(interval, identity.get("settings", {}).get("scan_interval_seconds", 60))
-                            summary = v2.status(local)
+                            legacy_active = bool(identity.get("settings", {}).get("prior")
+                                                 and local.get("migration_plan") and not local.get("legacy_retired"))
+                            try:
+                                v2.run_cycle(local, stopping=lambda: not running)
+                                summary = v2.status(local)
+                            except Exception as error:
+                                summary = dict(summary, state=v2.sqlite_status(error)
+                                               if isinstance(error, sqlite3.Error) else "state_error")
+                                v2_failed = True
+                            else:
+                                v2_failed = False
+                            finally:
+                                if running:
+                                    attempted = False
+                                    def attempt_legacy():
+                                        nonlocal attempted
+                                        attempted = True
+                                        return legacy_cycle()
+                                    try:
+                                        _continue_legacy(local, attempt_legacy, drain)
+                                    except (sqlite3.Error, OSError):
+                                        if legacy_active and not attempted:
+                                            legacy_cycle()
+                                        raise
+                                    interval = min(interval, identity.get("settings", {}).get("scan_interval_seconds", 60))
+                            if not v2_failed:
+                                summary = v2.status(local)
+                            elif running:
+                                try:
+                                    summary.update(local.get("legacy_backlog", {}))
+                                except (sqlite3.Error, OSError):
+                                    pass
                         elif local.get("legacy_retired"):
                             using_v2 = True
                             summary = v2.status(local)
