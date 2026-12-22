@@ -164,7 +164,13 @@ def _cycle(
     if follower is not None:
         config = follower.refresh(config, state)
     relay = RelayClient(config)
-    upload = relay.upload_ready(state) if state.ready_outbox(limit=1) else UploadResult(0, 0, 0)
+    try:
+        upload = relay.upload_ready(state) if state.ready_outbox(limit=1) else UploadResult(0, 0, 0)
+    except ValueError:
+        # An unreadable stored envelope must not stop local collection; the
+        # upload after the scan reports it as 0.2.1 did.
+        print("ready outbox entry is unreadable; scanning first", file=sys.stderr)
+        upload = UploadResult(0, 0, 0)
     identity = load_identity(identity_path)
     scanner = UsageScanner(
         config, identity.identifier_secret, state.register_source,
@@ -335,6 +341,9 @@ def main() -> None:
             if error.code in hints:
                 print(hints[error.code], file=sys.stderr)
             raise SystemExit(1) from None
+        except (ValueError, OSError) as error:
+            print(f"migrate failed: {type(error).__name__}: {error}", file=sys.stderr)
+            raise SystemExit(1) from None
         return
     if args.command == "status":
         summary = v2.read_status(args.state) if path.exists() or path.is_symlink() else None
@@ -428,8 +437,11 @@ def _legacy_available(args):
             oldest = state.connection.execute("""SELECT last_error FROM outbox
                 WHERE delivered_at IS NULL ORDER BY sequence LIMIT 1""").fetchone()
             available = not (oldest and oldest[0] in LEGACY_PERMANENT_ERRORS)
-            with state.connection:
-                state._set_metadata("v2_legacy_continuation", "active" if available else "retired")
+            try:
+                with state.connection:
+                    state._set_metadata("v2_legacy_continuation", "active" if available else "retired")
+            except sqlite3.Error:
+                pass  # the check itself succeeded; the note is rewritten next time
             return available
         finally:
             state.close()

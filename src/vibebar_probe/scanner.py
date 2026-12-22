@@ -1510,7 +1510,7 @@ class UsageScanner:
                 continue
             try:
                 source, generation = self._registered("antigravity", path, complete=complete)
-            except OSError:
+            except (OSError, sqlite3.Error):
                 incomplete += 1
                 continue
             if generation is None:
