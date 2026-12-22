@@ -78,6 +78,14 @@ class ProbeState:
                 next_attempt_at INTEGER NOT NULL,
                 last_error TEXT
             );
+            CREATE TABLE IF NOT EXISTS outbox_source_snapshots (
+                sequence INTEGER NOT NULL REFERENCES outbox(sequence) ON DELETE CASCADE,
+                source_key TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                file_identity TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                PRIMARY KEY(sequence, source_key, generation)
+            );
             CREATE INDEX IF NOT EXISTS outbox_delivery_idx
                 ON outbox(delivered_at, next_attempt_at, sequence);
             """
@@ -263,6 +271,12 @@ class ProbeState:
                     "UPDATE operations SET queued_sequence = ? WHERE operation_key = ?",
                     [(sequence, row["operation_key"]) for row in selected_rows],
                 )
+            used_sources = {(op["source_key"], op["source_generation"]) for op in payload["operations"]}
+            self.connection.executemany("""
+                INSERT OR IGNORE INTO outbox_source_snapshots
+                SELECT ?, source_key, generation, file_identity, size FROM sources
+                WHERE source_key = ? AND generation = ?
+            """, ((sequence, key, generation) for key, generation in used_sources))
             self._set_metadata("next_sequence", str(sequence + 1))
             self._set_metadata("last_status_batch_at", str(current))
             return sequence

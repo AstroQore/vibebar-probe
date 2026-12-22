@@ -101,6 +101,7 @@ def parser() -> argparse.ArgumentParser:
                       help="Replace an unused approval after revoking it on the Mac")
     migrate = commands.add_parser("migrate", parents=[shared], help="Choose an explicit UTC handoff hour")
     migrate.add_argument("--from-hour", required=True, metavar="YYYY-MM-DDTHH:00:00Z")
+    migrate.add_argument("--accept-gap", action="store_true", help="Proceed despite the reported backfill gaps")
     commands.add_parser("run-once", parents=[shared])
     commands.add_parser("run", parents=[shared])
     commands.add_parser("status", parents=[shared])
@@ -173,6 +174,8 @@ def _cycle(
     )
     upload = RelayClient(config).upload_ready(state)
     pruned = state.prune(config.replay_days)
+    oldest = state.connection.execute("""SELECT last_error FROM outbox WHERE delivered_at IS NULL
+        ORDER BY sequence LIMIT 1""").fetchone()
     return config, {
         "sources": result.statuses,
         "facts_observed": len(result.facts),
@@ -184,6 +187,7 @@ def _cycle(
         "uploaded": upload.delivered,
         "deferred": upload.deferred,
         "permanent_errors": upload.permanent_errors,
+        "last_upload_error": oldest[0] if oldest else None,
         "pruned": pruned,
         "state": state.status(),
     }
@@ -261,7 +265,11 @@ def main() -> None:
                 summary = v2.join(local, invitation.strip(), args.name, args.config,
                                   announce=lambda line: print(line, flush=True),
                                   home_directory=args.home_directory,
-                                  discard_revoked=args.discard_revoked_approval)
+                                  discard_revoked=args.discard_revoked_approval,
+                                  legacy_available=lambda: _legacy_available(args))
+                if local.get("migration_plan") and not local.get("migration_published"):
+                    _snapshot_legacy_backlog(args, local)
+                    summary = v2.run_cycle(local, marker_only=True)
         except (v2.RelayError, wire.Rejected) as error:
             print(f"join failed: {error.code}", file=sys.stderr)
             if error.code == "approved_pairing_pending":
@@ -282,14 +290,18 @@ def main() -> None:
             v2.hour_start(args.from_hour)
             wire.require(path.is_file(), "not_configured")
             with identity_lock(args.state), Local(path) as local:
-                wire.require(local.get("joined") and local.get("status") == "migration_needs_hour"
-                             and not local.get("migration_plan"), "migration_override_unavailable")
-                with local.db:
-                    local.set("migration_override", args.from_hour)
-                    local.set("status", "migration_pending")
-                print(json.dumps(v2.status(local), sort_keys=True))
+                summary = v2.set_manual_hour(local, args.state, args.from_hour,
+                    accept_gap=args.accept_gap, announce=lambda report: print(json.dumps(report, sort_keys=True)))
+                print(json.dumps(summary, sort_keys=True))
         except wire.Rejected as error:
             print(f"migrate failed: {error.code}", file=sys.stderr)
+            hints = {
+                "migration_hour_immutable": "The Relay accepted the replacement marker; its hour cannot change.",
+                "migration_marker_receipt_unknown": "The original marker receipt is still unknown. Retry when the Relay is reachable.",
+                "migration_gap_requires_acceptance": "Restore the reported evidence or use --accept-gap to accept the listed range.",
+            }
+            if error.code in hints:
+                print(hints[error.code], file=sys.stderr)
             raise SystemExit(1) from None
         return
     if args.command == "status":
@@ -329,35 +341,76 @@ def _legacy_status(args, *, include_outbox=True):
     return summary
 
 
-def _retry_legacy_handoff(args, local):
-    plan = local.get("migration_plan")
-    if not plan or local.get("legacy_retired") or local.get("head:usage") or local.get("cutover_pending"):
-        return
+LEGACY_PERMANENT_ERRORS = {"http_401", "http_403", "http_404", "http_410"}
+
+
+def _legacy_available(args):
+    """Check v1 once at join. A transient network failure leaves v1 active."""
     try:
+        with v2.sqlite_read(Path(args.state)) as reader:
+            reader.db.execute("SELECT operation_key FROM operations LIMIT 1").fetchone()
+            reader.db.execute("SELECT key FROM metadata LIMIT 1").fetchone()
+            oldest = reader.db.execute("""SELECT last_error FROM outbox
+                WHERE delivered_at IS NULL ORDER BY sequence LIMIT 1""").fetchone()
+        if oldest and oldest[0] in LEGACY_PERMANENT_ERRORS:
+            return False
         config = load_config(args.config)
+        identity = load_identity(args.identity)
         state = ProbeState(args.state)
         try:
-            row = state.connection.execute(
-                """SELECT sequence, last_error FROM outbox WHERE delivered_at IS NULL
-                   AND next_attempt_at <= ? ORDER BY sequence LIMIT 1""", (int(time.time()),)
-            ).fetchone()
-            if row is None or row["last_error"] in ("http_401", "http_403", "http_404", "http_410"):
-                return
-            delivered = RelayClient(config, timeout_seconds=5).upload_ready(state, limit=1)
+            if oldest is None:
+                state.enqueue(config=config, identity=identity, source_statuses={},
+                              last_scan_at=timestamp(), force_heartbeat=True)
+            RelayClient(config, timeout_seconds=5).upload_ready(state, limit=1)
+            oldest = state.connection.execute("""SELECT last_error FROM outbox
+                WHERE delivered_at IS NULL ORDER BY sequence LIMIT 1""").fetchone()
+            return not (oldest and oldest[0] in LEGACY_PERMANENT_ERRORS)
         finally:
             state.close()
-        if delivered.delivered:
-            latest = v2.legacy_handoff(args.state, override=plan["hour"])
-            with local.db:
-                local.set("migration_plan", plan | {
-                    "covered": sorted(set(plan["covered"]) | set(latest["covered"])),
-                    "required": plan["required"] | latest["required"],
-                    "coverage_unknown": plan.get("coverage_unknown") or latest.get("coverage_unknown"),
-                })
-    except (OSError, ValueError, KeyError, sqlite3.Error):
-        # The local v2 plan remains valid even when the legacy transport,
-        # credential, or database is no longer accessible.
+    except sqlite3.Error as exc:
+        return v2.sqlite_status(exc) == "state_busy"
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _snapshot_legacy_backlog(args, local):
+    try:
+        with v2.sqlite_read(Path(args.state)) as reader, reader.db:
+            reader.db.execute("BEGIN")
+            pending = reader.db.execute("SELECT count(*) FROM outbox WHERE delivered_at IS NULL").fetchone()[0]
+            unbatched = reader.db.execute("SELECT count(*) FROM operations WHERE queued_sequence IS NULL").fetchone()[0]
+            error = reader.db.execute("SELECT last_error FROM outbox WHERE delivered_at IS NULL ORDER BY sequence LIMIT 1").fetchone()
+        with local.db:
+            local.set("legacy_backlog", {"v1_outbox_pending": pending,
+                      "v1_unbatched_operations": unbatched, "v1_error": error[0] if error else None})
+    except (OSError, sqlite3.Error):
+        pass
+
+
+def _continue_legacy(local, run_legacy):
+    identity = local.get("identity") or {}
+    plan = local.get("migration_plan")
+    if (not identity.get("settings", {}).get("prior") or not plan or local.get("legacy_retired")):
         return
+    try:
+        legacy = run_legacy()
+        backlog = {"v1_outbox_pending": legacy["state"]["outbox_pending"],
+                   "v1_unbatched_operations": legacy["state"]["unbatched_operations"],
+                   "v1_error": legacy.get("last_upload_error")}
+    except wire.Rejected as exc:
+        backlog = dict(local.get("legacy_backlog", {}), v1_error=exc.code)
+        with local.db:
+            local.set("legacy_backlog", backlog)
+        return
+    with local.db:
+        local.set("legacy_backlog", backlog)
+        grace = identity["settings"].get("migration_grace_seconds", v2.DEFAULT_GRACE_SECONDS)
+        if (local.get("migration_published") and v2.clock() >= v2.hour_start(plan["hour"]) + grace
+                and not backlog["v1_outbox_pending"] and not backlog["v1_unbatched_operations"]
+                and not any(value in ("error", "locked") for value in legacy["sources"].values())):
+            local.set("legacy_retired", True)
+            if local.get("status") == "migration_draining_v1":
+                local.set("status", "current")
 
 
 def _run(args, path):
@@ -406,10 +459,11 @@ def _run(args, path):
                             identity = local.get("identity") or {}
                             interval = identity.get("settings", {}).get("scan_interval_seconds", 60)
                             summary = v2.status(local)
-                            summary = v2.run_cycle(local, legacy_state=args.state, stopping=lambda: not running)
-                            if running and summary["state"] in ("migration_waiting_for_usage",
-                                                               "migration_waiting_for_logs", "commit_deferred"):
-                                _retry_legacy_handoff(args, local)
+                            v2.run_cycle(local, stopping=lambda: not running)
+                            if running:
+                                _continue_legacy(local, legacy_cycle)
+                                interval = min(interval, identity.get("settings", {}).get("scan_interval_seconds", 60))
+                            summary = v2.status(local)
                         elif local.get("legacy_retired"):
                             using_v2 = True
                             summary = v2.status(local)

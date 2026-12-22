@@ -81,7 +81,7 @@ PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
 参见 [设备同步 v2](docs/PROTOCOL-V2.md)，包含自建 Relay、迁移、状态和用量限制。
 v1 已冻结，在已纳管机器上继续使用原配置与 outbox。
 
-发布替换标记前，探针会核验已送达的 v1 用量是否完整恢复。迁移完成前请保留原始日志和本地送达账本。
+探针会预告未来的 UTC 整点，并在宽限期内继续发送 v1 用量，以补齐晚写入的记录。v1 已不可用时，可用 `migrate --from-hour` 指定整点；若选择过去的小时，命令会先检查本地日志。
 
 ## 多工作区
 

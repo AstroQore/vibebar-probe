@@ -99,9 +99,10 @@ adjust the owning home directory during deployment and verify the result with
 
 See [Device sync v2](docs/PROTOCOL-V2.md) for self-hosted Relay, migration,
 status and usage limitations. Frozen v1 enrollments retain their existing
-configuration and outbox. The writer verifies coverage of retained legacy
-receipts before publishing the replacement marker. Keep the original logs
-and delivery ledger available through the handoff.
+configuration and outbox. The writer schedules a future UTC hour, then overlaps legacy uploads
+through a grace period to catch late arrivals. If v1 is unavailable,
+`migrate --from-hour` selects a boundary and checks local files before a
+past-hour backfill.
 
 ## Multiple workspaces
 

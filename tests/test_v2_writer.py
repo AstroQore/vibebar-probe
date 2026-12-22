@@ -6,7 +6,6 @@ import sqlite3
 import time
 from contextlib import closing, redirect_stdout
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,13 +16,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
-from unittest.mock import patch
 
 from vibebar_probe import cli
-from vibebar_probe.config import ProbeConfig
-from vibebar_probe.transport import RelayClient
+from vibebar_probe.crypto import decrypt_ingest_for_test
+from vibebar_probe.identity import create_identity
 from vibebar_probe.state import ProbeState
-from vibebar_probe.scanner import _observation
 from vibebar_probe.v2 import client, roster, wire
 from vibebar_probe.v2.local import Local, database_path, identity_lock
 from vibebar_probe.v2.payloads import hour_records
@@ -87,294 +84,278 @@ class WriterTests(unittest.TestCase):
 
 @unittest.skipUnless(RELAY and PROTOCOL, "set VIBEBAR_RELAY_SOURCE and VIBEBAR_PROTOCOL_SOURCE")
 class RelayIntegrationTests(unittest.TestCase):
-    def test_disabled_v1_cross_hour_marker_pressure_retry_rotate_revoke(self):
-        import jsonschema
-
+    def test_future_handoff_and_manual_bridge_against_relay(self):
         protocol = Path(PROTOCOL)
         sys.path[:0] = [str(protocol / "reference"), str(protocol / "interop")]
         try:
             from relay import RelayProcess, Scenario, expect
-            from vibebar_v2 import handshake as reference_handshake, keys, records as reference_records
-            from vibebar_v2 import roster as reference_roster, usage
+            from vibebar_v2 import handshake, keys, records as reference_records, roster as reference_roster, usage
         finally:
             del sys.path[:2]
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             relay = RelayProcess(Path(RELAY), root)
-            try:
-                relay.start()
-                scenario = Scenario(relay)
-                full = scenario.bootstrap()
-                previous = full.pin.latest
-                pairing, secret = os.urandom(16), os.urandom(16)
-                code = reference_handshake.invite_text(workspace=scenario.workspace, pairing_id=pairing,
-                    secret=secret, genesis_hash=full.pin.genesis_hash, relay=relay.address)
-                slot = "/v2/pairings/" + wire.b64(pairing)
-                expect(full.write("pairings", {"pairing": wire.b64(pairing)}))
+            self.addCleanup(relay.stop)
+            relay.start()
+            scenario = Scenario(relay)
+            full = scenario.bootstrap()
+            core_key = client.private(client.scalar())
+            legacy_receipts, legacy_codes = [], [200]
+            class LegacyRelay(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    envelope = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    if legacy_codes[0] == 200:
+                        legacy_receipts.append(json.loads(decrypt_ingest_for_test(envelope, core_key)))
+                    self.send_response(legacy_codes[0])
+                    self.end_headers()
+                    self.wfile.write(b'{"accepted":true}' if legacy_codes[0] == 200 else b'{"error":"v1_disabled"}')
 
-                state = root / "probe.sqlite3"
-                legacy = ProbeState(str(state))
-                try:
-                    with legacy.connection:
-                        legacy.connection.execute(
-                            "INSERT INTO outbox VALUES (1, ?, 1, NULL, 0, 1, NULL)", ('{"synthetic":true}',)
-                        )
-                    legacy._set_metadata("next_sequence", "2")
-                    legacy.connection.commit()
-                    old_rows = [tuple(row) for row in legacy.connection.execute("SELECT * FROM outbox")]
-                finally:
-                    legacy.close()
-                config = root / "config.json"
-                home = root / "home/example"
+                def log_message(self, *_):
+                    pass
+
+            legacy_relay = HTTPServer(("127.0.0.1", 0), LegacyRelay)
+            thread = Thread(target=legacy_relay.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(legacy_relay.server_close)
+            self.addCleanup(legacy_relay.shutdown)
+
+            def profile(name, *, enrolled):
+                directory = root / name
+                directory.mkdir()
+                state = directory / "probe.sqlite3"
+                config = directory / "config.json"
+                identity = directory / "identity.json"
+                home = directory / "home/example"
                 prior = str(uuid4())
-                config.write_text(json.dumps({"schema": 1, "device_id": prior, "home_directory": str(home)}))
-                db_path = database_path(state)
+                settings = {"schema": 1, "device_id": prior, "home_directory": str(home)}
+                if enrolled:
+                    with closing(ProbeState(str(state))) as legacy:
+                        self.assertEqual(legacy.status()["outbox_pending"], 0)
+                    create_identity(str(identity))
+                    credential = directory / "credential.json"
+                    credential.write_text(json.dumps({"schema": 1, "role": "probe", "workspace_id": scenario.workspace,
+                        "device_id": prior, "bearer_token": "synthetic" * 4}))
+                    credential.chmod(0o600)
+                    import base64
+                    settings.update(workspace_id=scenario.workspace, credential_file=str(credential),
+                        alias="Synthetic probe", key_id="synthetic", core_public_key=base64.b64encode(
+                            wire.unb64(wire.point(core_key), 65)).decode(),
+                        relay_url=f"http://127.0.0.1:{legacy_relay.server_port}")
+                config.write_text(json.dumps(settings))
+                return SimpleNamespace(state=state, config=config, identity=identity, home=home,
+                                       prior=prior, db=database_path(state))
 
-                def interrupt(_digits):
-                    raise KeyboardInterrupt
+            def command(probe, *arguments, failure=False):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                from contextlib import redirect_stderr
+                args = ["probe", "--state", str(probe.state), "--config", str(probe.config),
+                        "--identity", str(probe.identity), *arguments]
+                with patch.object(sys, "argv", args), redirect_stdout(stdout), redirect_stderr(stderr):
+                    if failure:
+                        with self.assertRaises(SystemExit) as exit_:
+                            cli.main()
+                        self.assertEqual(exit_.exception.code, 1)
+                    else:
+                        cli.main()
+                rows = [json.loads(line) for line in stdout.getvalue().splitlines() if line.startswith("{")]
+                return rows, stderr.getvalue()
 
-                with identity_lock(state), Local(db_path) as local:
+            def pair(probe):
+                full.sync()
+                pairing, secret = os.urandom(16), os.urandom(16)
+                invite = handshake.invite_text(workspace=scenario.workspace, pairing_id=pairing,
+                    secret=secret, genesis_hash=full.pin.genesis_hash, relay=relay.address)
+                expect(full.write("pairings", {"pairing": wire.b64(pairing)}))
+                prefix = "/v2/pairings/" + wire.b64(pairing)
+                with Local(probe.db) as local:
                     with self.assertRaises(KeyboardInterrupt):
-                        client.join(local, code, "Synthetic Probe", config, announce=interrupt)
-                    saved = local.get("identity")
-                opened = reference_handshake.open_slot(secret, pairing, "join", expect(relay.request("GET", slot + "/join")))
+                        client.join(local, invite, None, probe.config,
+                                    announce=lambda _: (_ for _ in ()).throw(KeyboardInterrupt()))
+                request = handshake.open_slot(secret, pairing, "join", expect(relay.request("GET", prefix + "/join")))
                 owner = str(uuid4())
-                entry = {key: opened[key] for key in ("kind", "signing", "agreement")}
+                entry = {key: request[key] for key in ("kind", "signing", "agreement")}
                 entry.update(id=owner, status="active", grants={"device": "w", "usage": "w"})
-                candidate = scenario.successor(previous, full, lambda value: value["devices"].append(entry))
-                accept = {"device": owner, "roster": 2, "roster_hash": reference_roster.name(candidate), "heads": {}}
-                packets = scenario.packets(previous, candidate)
-                self.assertEqual(packets, [])
-                source = SimpleNamespace(id=owner)
-                expect(full.write("approvals", {"pairing": wire.b64(pairing), "roster": candidate, "device": owner,
-                    "token": opened["token"], "key_packets": packets,
-                    "accept": reference_handshake.seal_slot(secret, pairing, "accept", accept)}))
+                previous = full.pin.latest
+                new = scenario.successor(previous, full, lambda value: value["devices"].append(entry))
+                accept = {"device": owner, "roster": new["version"], "roster_hash": reference_roster.name(new), "heads": {}}
+                expect(full.write("approvals", {"pairing": wire.b64(pairing), "roster": new, "device": owner,
+                    "token": request["token"], "key_packets": scenario.packets(previous, new),
+                    "accept": handshake.seal_slot(secret, pairing, "accept", accept)}))
+                # An approved accept must survive the expiry of its join slot.
+                with closing(sqlite3.connect(relay.db)) as db, db:
+                    db.execute("UPDATE v2_pairings SET expires = ?", (int(time.time()) - 60,))
+                self.assertEqual(relay.request("GET", prefix + "/join")[0], 410)
+                self.assertEqual(relay.request("GET", prefix + "/accept")[0], 200)
+                rows, _ = command(probe, "join", invite)
+                self.assertEqual(rows[-1]["device_id"], owner)
+                return SimpleNamespace(id=owner)
 
-                def command(*arguments):
-                    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-                    return subprocess.run(
-                        [sys.executable, "-m", "vibebar_probe.cli", "--state", str(state),
-                         "--config", str(config), *arguments], env=env, check=True,
-                        text=True, capture_output=True, timeout=30,
-                    ).stdout
-
-                with closing(sqlite3.connect(relay.db)) as connection, connection:
-                    connection.execute("UPDATE v2_pairings SET expires = ?", (int(time.time()) - 60,))
-                self.assertEqual(relay.request("GET", slot + "/join")[0], 410)
-                self.assertEqual(relay.request("GET", slot + "/accept")[0], 200)
-                joined = command("join", code)
-                self.assertEqual(json.loads(joined.splitlines()[-1])["device_id"], owner)
-                with Local(db_path) as local:
-                    self.assertEqual(local.get("identity"), saved)
-                self.assertEqual(relay.request("GET", slot + "/accept")[0], 410)
-
-                path = home / ".codex/sessions/synthetic.jsonl"
-                path.parent.mkdir(parents=True)
-                boundary = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-                previous_hour = client.utc_hour(boundary.timestamp() - 1)
-                earlier = (boundary - timedelta(seconds=3)).isoformat()
-                tail = (boundary - timedelta(seconds=1)).isoformat()
-                next_hour = (boundary + timedelta(seconds=1)).isoformat()
-                # v1 had already handed off 10 tokens, had 2 queued, and
-                # never observed the 3 tokens immediately before midnight.
-                with closing(sqlite3.connect(state)) as connection, connection:
-                    connection.execute("INSERT INTO outbox VALUES (2, '{}', 1, 2, 0, 1, NULL)")
-                    connection.execute("INSERT OR REPLACE INTO metadata VALUES ('last_scan_at', ?)",
-                                       ((boundary - timedelta(seconds=2)).isoformat(),))
-                    for key, when, sequence in (("sent", earlier, 2), ("queued", earlier, 1)):
-                        connection.execute("INSERT INTO operations VALUES (?, ?, 1, ?)", (key,
-                            json.dumps({"op": "usage_upsert", "tool": "codex", "occurred_at": when}), sequence))
-                disabled_requests = []
-                class DisabledV1(BaseHTTPRequestHandler):
-                    def do_POST(self):
-                        disabled_requests.append(self.path)
-                        self.send_response(410)
-                        self.end_headers()
-                        self.wfile.write(b'{"error":"v1_disabled"}')
-
-                    def log_message(self, *_):
-                        pass
-
-                with HTTPServer(("127.0.0.1", 0), DisabledV1) as legacy_relay:
-                    legacy_relay.timeout = 5
-                    server = Thread(target=legacy_relay.handle_request, daemon=True)
-                    server.start()
-                    legacy_config = ProbeConfig(scenario.workspace, prior,
-                        f"http://127.0.0.1:{legacy_relay.server_port}", "synthetic" * 4,
-                        bytes(65), 1, "synthetic", "Synthetic Probe", str(home), None, 60, 30)
-                    legacy = ProbeState(str(state))
-                    try:
-                        self.assertEqual(RelayClient(legacy_config, timeout_seconds=5).upload_ready(legacy).permanent_errors, 1)
-                        row = legacy.connection.execute("SELECT last_error FROM outbox WHERE sequence = 1").fetchone()
-                        self.assertEqual(row["last_error"], "http_410")
-                    finally:
-                        legacy.close()
-                        server.join(timeout=6)
-                    self.assertEqual(disabled_requests, [f"/v1/workspaces/{scenario.workspace}/streams/ingest/batches"])
-
-                def snapshot(when, tokens):
-                    return {"type": "event_msg", "timestamp": when, "payload": {"type": "token_count",
-                            "info": {"total_token_usage": {"input_tokens": tokens}}}}
-                path.with_name("legacy.jsonl").write_text("".join(json.dumps(line) + "\n" for line in (
-                    snapshot(earlier, 10), snapshot(earlier, 12), snapshot(tail, 15),
-                )))
-                path.write_text("\n".join(json.dumps(line) for line in (
-                    {"type": "session_meta", "payload": {"id": "synthetic-private-session",
-                                                        "cwd": "/home/example/synthetic-project"}},
-                    {"type": "token_usage_record", "timestamp": next_hour, "payload": {
-                        "response_id": "synthetic-response", "model": "synthetic-model",
-                        "usage": {"input_tokens": 12, "cached_input_tokens": 2, "output_tokens": 3}}},
-                )) + "\n")
-
-                missing_path = path.with_name("second-source.jsonl")
-                missing_path.write_text("{malformed}\n")
-                missing_source = _observation("codex", missing_path, bytes(32))
-                observed = _observation("codex", path.with_name("legacy.jsonl"), bytes(32))
-                legacy = ProbeState(str(state))
-                try:
-                    legacy.register_source(observed)
-                    legacy.register_source(missing_source)
-                    with legacy.connection:
-                        legacy.connection.execute("INSERT INTO operations VALUES (?, ?, 1, 2)",
-                            ("second-sent", json.dumps({"op": "usage_upsert", "tool": "codex", "occurred_at": earlier,
-                                "source_key": missing_source.source_key, "source_generation": 1,
-                                "tokens": {"input": 4, "output": 0, "cache_read": 0, "cache_creation": 0}})))
-                        legacy.connection.execute("UPDATE operations SET operation_json = ? WHERE operation_key = 'sent'",
-                            (json.dumps({"op": "usage_upsert", "tool": "codex", "occurred_at": earlier,
-                                         "source_key": observed.source_key, "source_generation": 1,
-                                         "tokens": {"input": 10, "output": 0, "cache_read": 0,
-                                                    "cache_creation": 0}}),))
-                finally:
-                    legacy.close()
-
-                args = cli.parse_arguments(["run-once", "--state", str(state), "--config", str(config)])
-                blocked = json.loads(command("run-once"))
-                self.assertEqual(blocked["state"], "migration_waiting_for_logs")
-                self.assertEqual(blocked["migration_missing_events"], 1)
+            def read(collection, source):
                 full.sync()
-                self.assertNotIn("replaces", json.loads(full.read("device", source)[0]))
-                self.assertIsNone(full.readers.get(("usage", owner)))
-                missing_path.write_text(json.dumps(snapshot(earlier, 4)) + "\n")
-                output = io.StringIO()
-                real_request = client.workspace_request
-                rejected = []
-                def marker_507(relay_client, identity, method, route, raw=None):
-                    if route == "commits":
-                        head = wire.parse(raw)["head"]
-                        if head["collection"] == "device" and head["head"] > 1:
-                            rejected.append(head["head"])
-                            raise client.RelayError(507, {"error": "storage_pressure"})
-                    return real_request(relay_client, identity, method, route, raw)
+                if (collection, source.id) not in full.readers:
+                    return []
+                return [json.loads(raw) for raw in full.read(collection, source)]
 
-                # v1 is permanently unavailable. Its local receipt ledger
-                # alone drives the handoff, without constructing a v1 client.
-                with patch.object(cli, "RelayClient", side_effect=AssertionError("v1 Relay disabled")), \
-                     patch.object(client, "workspace_request", side_effect=marker_507), redirect_stdout(output):
-                    cli._run(args, db_path)
-                self.assertTrue(rejected)
-                self.assertEqual(json.loads(output.getvalue())["state"], "migration_marker_storage_pressure")
-                full.sync()
-                self.assertEqual(full.read("usage", source), [])
-                self.assertNotIn("replaces", json.loads(full.read("device", source)[0]))
-                self.assertEqual(json.loads(command("status"))["migration_hour"], previous_hour)
-                # Saturate the writer's actual quota immediately after the
-                # covered usage commit. Its reserved heartbeat makes the
-                # signed marker a shrinking commit, so the real Relay takes it.
-                def cap_on_marker(relay_client, identity, method, route, raw=None):
-                    if route == "commits":
-                        head = wire.parse(raw)["head"]
-                        if head["collection"] == "device" and head["head"] > 1:
-                            with closing(sqlite3.connect(relay.db)) as conn, conn:
-                                used = conn.execute("SELECT stored_bytes FROM v2_devices WHERE id = ?", (owner,)).fetchone()[0]
-                                conn.execute("UPDATE v2_workspaces SET source_max_bytes = ? WHERE id = ?",
-                                             (used, scenario.workspace))
-                    return real_request(relay_client, identity, method, route, raw)
-                output = io.StringIO()
-                with patch.object(client, "workspace_request", side_effect=cap_on_marker), redirect_stdout(output):
-                    cli._run(args, db_path)
-                self.assertEqual(json.loads(output.getvalue())["state"], "current")
-                full.sync()
-                covered_payloads = [json.loads(raw) for raw in full.read("usage", source)]
-                self.assertEqual([item["hour"] for item in covered_payloads], [previous_hour])
-                device = json.loads(full.read("device", source)[0])
-                self.assertEqual(device["replaces"], {"via": prior, "hour": previous_hour})
-                # Counting with the prior bridge discards only the replaced
-                # interval, including any portion of its first hour already sent.
-                bridge = covered_payloads[0] | {"via": prior, "id": prior + covered_payloads[0]["id"][1:],
-                          "events": [covered_payloads[0]["events"][0] | {"in": 10}]}
-                with closing(sqlite3.connect(relay.db)) as conn, conn:
-                    conn.execute("UPDATE v2_workspaces SET source_max_bytes = ?", (1 << 18,))
-                self.assertEqual(json.loads(command("run-once"))["state"], "current")
-                full.sync()
-                all_usage = [json.loads(raw) for raw in full.read("usage", source)]
-                reports = [{"device": owner, "kind": "source", "payload": item} for item in all_usage]
-                reports.append({"device": full.id, "kind": "full", "payload": bridge})
-                totals = usage.count_events(reports, replacements={prior: previous_hour})["totals"]
-                self.assertEqual((totals["in"], totals["cr"], totals["out"]), (29, 2, 3))
-                self.assertIsNotNone(json.loads(command("status"))["last_commit_at"])
-                views = full.sync(limit=2)
-                self.assertEqual(views["usage", owner], ("current", None))
-                self.assertEqual(views["device", owner], ("current", None))
-                scoped = scenario.feed(wire.unb64(saved["token"], 32))
-                self.assertEqual({entry["type"] for entry in scoped["changes"]}, {"roster"})
-                usage_payload = next(item for item in all_usage if item["hour"] != previous_hour)
-                device_payload = json.loads(full.read("device", source)[0])
-                for collection, payload, check in (
-                    ("usage_hour", usage_payload, usage.validate_hour),
-                    ("device", device_payload, usage.validate_device),
-                ):
-                    schema = Path(__file__).parent / "schemas" / f"{collection}-v2.schema.json"
-                    jsonschema.validate(payload, json.loads(schema.read_text()))
-                    check(payload)
-                registry = json.loads((protocol / "usage-identity.json").read_text())
-                event = usage_payload["events"][0]
-                self.assertEqual(event["id"], usage.usage_id(registry, "codex", {"response_id": "synthetic-response"}))
-                self.assertEqual((event["in"], event["cr"], event["out"]), (10, 2, 3))
-                self.assertIsNone(event["project"])
-                self.assertNotIn("synthetic-private-session", wire.canonical(event).decode())
-                self.assertEqual(device_payload["replaces"], {"via": prior, "hour": previous_hour})
+            def add_log(probe, name, at, tokens):
+                path = probe.home / ".codex/sessions" / (name + ".jsonl")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+                with path.open("a") as handle:
+                    for row in ({"type": "event_msg", "payload": {"type": "task_started"}},
+                                {"type": "token_usage_record", "timestamp": stamp, "payload": {
+                                    "response_id": name, "usage": {"input_tokens": tokens}}},
+                                {"type": "event_msg", "timestamp": stamp, "payload": {"type": "token_count",
+                                    "info": {"last_token_usage": {"input_tokens": tokens}}}}):
+                        handle.write(json.dumps(row) + "\n")
+                return path
 
-                with Local(db_path) as local:
+            boundary = int(time.time()) // 3600 * 3600
+            now = boundary + 600
+            with patch.object(client, "clock", side_effect=lambda: now):
+                healthy = profile("healthy", enrolled=True)
+                old_file = add_log(healthy, "before", boundary + 1, 12)
+                self.assertEqual(command(healthy, "run-once")[0][-1]["protocol_version"], 1)
+                floor = boundary + 7200
+                h = client.utc_hour(floor)
+                marker = {"via": healthy.prior, "hour": h}
+
+                sent = []
+                request = client.workspace_request
+                def lose_marker_receipt(relay_, identity, method, route, raw=None):
+                    receipt = request(relay_, identity, method, route, raw)
+                    if route == "commits" and wire.parse(raw)["head"]["collection"] == "device":
+                        sent.append(raw)
+                        if len(sent) == 1:
+                            raise wire.Rejected("relay_unreachable")
+                    return receipt
+
+                with patch.object(client, "workspace_request", side_effect=lose_marker_receipt):
+                    writer = pair(healthy)
+                    self.assertEqual(command(healthy, "status")[0][-1]["state"], "relay_unreachable")
+                    now += 3700
+                    self.assertEqual(command(healthy, "run-once")[0][-1]["state"], "migration_waiting_for_hour")
+                self.assertEqual(len(sent), 2)
+                self.assertEqual(sent[0], sent[1])
+                self.assertEqual(read("device", writer)[0]["replaces"], marker)
+                self.assertEqual(read("usage", writer), [])
+                _, error = command(healthy, "migrate", "--from-hour", client.utc_hour(boundary), failure=True)
+                self.assertIn("migration_hour_immutable", error)
+
+                # Old logs can be renamed or rewritten, and may contain
+                # inherited history or times that differ from old receipts.
+                archive = old_file.parent.parent / "archived_sessions"
+                archive.mkdir()
+                old_file.rename(archive / old_file.name)
+                replacement = archive / "replacement.tmp"
+                content = (archive / old_file.name).read_text()
+                old_date = datetime.fromtimestamp(boundary + 1, timezone.utc).isoformat()
+                shifted = datetime.fromtimestamp(boundary + 2, timezone.utc).isoformat()
+                replacement.write_text(json.dumps({"type": "event_msg", "timestamp": shifted, "payload": {
+                    "type": "token_count", "info": {"total_token_usage": {"input_tokens": 5}}}}) + "\n"
+                    + content.replace(old_date, shifted))
+                replacement.replace(archive / old_file.name)
+                add_log(healthy, "late", floor - 1, 3)
+                add_log(healthy, "new", floor + 1, 7)
+                now = floor + 610
+                row = command(healthy, "run-once")[0][-1]
+                self.assertEqual(row["migration_phase"], "draining_v1")
+                self.assertFalse(row["legacy_retired"])
+                exported = [op for batch in legacy_receipts for op in batch["operations"]
+                            if op["op"] == "usage_upsert"]
+                self.assertTrue(any(op["tokens"]["input"] == 3 for op in exported))
+                self.assertTrue(any(op["tokens"]["input"] == 7 for op in exported))
+                published = read("usage", writer)
+                self.assertEqual([(item["hour"], [e["in"] for e in item["events"]]) for item in published], [(h, [7])])
+                self.assertEqual(read("device", writer)[0]["replaces"], marker)
+
+                # Crossing grace with an undelivered batch keeps the v1
+                # scanner active. The next accepted upload retires it.
+                add_log(healthy, "late-again", floor - 2, 8)
+                add_log(healthy, "second-hour", floor + 3601, 9)
+                now = floor + 6 * 3600 + 1
+                legacy_codes[0] = 503
+                row = command(healthy, "run-once")[0][-1]
+                self.assertGreater(row["v1_outbox_pending"], 0)
+                self.assertFalse(row["legacy_retired"])
+                with closing(sqlite3.connect(healthy.state)) as db, db:
+                    db.execute("UPDATE outbox SET next_attempt_at = 0 WHERE delivered_at IS NULL")
+                legacy_codes[0] = 200
+                self.assertTrue(command(healthy, "run-once")[0][-1]["legacy_retired"])
+                self.assertEqual(read("device", writer)[0]["replaces"], marker)
+                scenario.revoke(full, writer)
+                self.assertEqual(command(healthy, "run-once")[0][-1]["state"], "revoked")
+                replacement_writer = pair(healthy)
+                command(healthy, "run-once")
+                self.assertEqual(read("device", replacement_writer)[0]["replaces"], marker)
+                self.assertEqual([r["hour"] for r in read("usage", replacement_writer)], [client.utc_hour(floor + 3600)])
+                self.assertEqual(command(healthy, "status")[0][-1]["migration_usage_floor"],
+                                 client.utc_hour(floor + 3600))
+
+                disabled = profile("disabled", enrolled=True)
+                legacy_codes[0] = 410
+                pair(disabled)
+                self.assertEqual(command(disabled, "run-once")[0][-1]["state"], "migration_needs_hour")
+                with closing(ProbeState(str(disabled.state))) as db:
+                    self.assertEqual(db.connection.execute("SELECT last_error FROM outbox").fetchone()[0],
+                                     "http_410")
+                disabled_hour = client.utc_hour(boundary - 3600)
+                self.assertEqual(command(disabled, "migrate", "--from-hour", disabled_hour)[0][-1]["state"],
+                                 "migration_pending")
+                legacy_codes[0] = 200
+
+                # Equivalent to DeviceSyncProbeWriterTests' second probe,
+                # which has a v1 device ID and no local delivery ledger.
+                manual = profile("manual", enrolled=False)
+                old = boundary - 3600
+                add_log(manual, "before", old - 1, 40)
+                add_log(manual, "after", old + 1, 20)
+                source = pair(manual)
+                self.assertEqual(command(manual, "run-once")[0][-1]["state"], "migration_needs_hour")
+                hour = client.utc_hour(old)
+                rows, error = command(manual, "migrate", "--from-hour", hour, failure=True)
+                self.assertTrue(rows[0]["ledger_unreadable"])
+                self.assertIn("migration_gap_requires_acceptance", error)
+                rows, _ = command(manual, "migrate", "--from-hour", hour, "--accept-gap")
+                self.assertTrue(rows[0]["gap_accepted"])
+                self.assertEqual(command(manual, "run-once")[0][-1]["state"], "current")
+                self.assertEqual(read("device", source)[0]["replaces"], {"via": manual.prior, "hour": hour})
+                self.assertEqual([(r["hour"], [e["in"] for e in r["events"]]) for r in read("usage", source)],
+                                 [(hour, [20])])
+                payload = read("usage", source)[0]
+                bridge = payload | {"via": manual.prior, "id": manual.prior + payload["id"][1:]}
+                result = usage.count_events([
+                    {"device": source.id, "kind": "source", "payload": payload},
+                    {"device": full.id, "kind": "full", "payload": bridge},
+                ], replacements={manual.prior: hour})
+                self.assertEqual(result["totals"]["in"], 20)
+
+                # Keep existing writer reliability coverage with the new
+                # handoff order: exact retry and stale-generation rebuild.
+                with Local(manual.db) as local:
                     writer = client.Writer(local)
-                    writer.prepare("usage", [[usage_payload["id"], usage_payload]])
+                    writer.prepare("usage", [[payload["id"], payload]])
                     raw = local.db.execute("SELECT raw FROM pending WHERE collection='usage'").fetchone()[0]
-                    first = client.workspace_request(writer.relay, saved, "POST", "commits", raw)
-                    self.assertFalse(first["duplicate"])
-                # Simulate process death after Relay accepted, before local receipt.
-                self.assertEqual(json.loads(command("run-once"))["state"], "current")
-                duplicate = expect(scenario.request("POST", "commits", raw=raw, token=wire.unb64(saved["token"], 32)))
-                self.assertTrue(duplicate["duplicate"])
-
-                with Local(db_path) as local:
-                    writer = client.Writer(local)
-                    writer.prepare("usage", [[usage_payload["id"], usage_payload]])
-                    raw = local.db.execute("SELECT raw FROM pending WHERE collection='usage'").fetchone()[0]
+                    self.assertFalse(client.workspace_request(writer.relay, writer.identity,
+                                                               "POST", "commits", raw)["duplicate"])
+                    token = wire.unb64(writer.identity["token"], 32)
+                self.assertEqual(command(manual, "run-once")[0][-1]["state"], "current")
+                receipt = expect(scenario.request("POST", "commits", raw=raw, token=token))
+                self.assertTrue(receipt["duplicate"])
+                with Local(manual.db) as local:
+                    client.Writer(local).prepare("usage", [[payload["id"], payload]])
                 full.sync()
                 previous = full.pin.latest
                 rotated = scenario.successor(previous, full, lambda value: scenario.rotate(value, {"usage"}))
                 packets = scenario.packets(previous, rotated)
                 keys.verify_publication(previous, rotated, packets)
                 expect(full.write("roster", {"roster": rotated, "key_packets": packets}))
-                self.assertEqual(json.loads(command("run-once"))["state"], "commit_deferred")
-                with Local(db_path) as local:
+                self.assertEqual(command(manual, "run-once")[0][-1]["state"], "commit_deferred")
+                with Local(manual.db) as local:
                     rebuilt = local.db.execute("SELECT raw FROM pending WHERE collection='usage'").fetchone()[0]
-                    self.assertNotEqual(rebuilt, raw)
                     self.assertEqual(wire.parse(rebuilt)["records"][0]["generation"], 2)
-                self.assertEqual(json.loads(command("run-once"))["state"], "current")
-                self.assertEqual(full.sync()["usage", owner], ("current", None))
-                current = full.readers["usage", owner]
+                self.assertEqual(command(manual, "run-once")[0][-1]["state"], "current")
+                full.sync()
+                current = full.readers["usage", source.id]
                 reference_records.verify_state(current.visible_head, current.visible, full.pin)
-                self.assertIn(usage_payload, [json.loads(raw) for raw in full.read("usage", source)])
-                scenario.revoke(full, source)
-                self.assertEqual(json.loads(command("run-once"))["state"], "revoked")
-                self.assertEqual(json.loads(command("status"))["state"], "revoked")
-                legacy = ProbeState(str(state))
-                try:
-                    self.assertEqual(legacy.status()["outbox_pending"], 1)
-                    preserved = legacy.connection.execute("SELECT sequence, envelope_json FROM outbox WHERE sequence = 1").fetchone()
-                    self.assertEqual(tuple(preserved), old_rows[0][:2])
-                finally:
-                    legacy.close()
-            finally:
-                relay.stop()
+                self.assertEqual(read("device", source)[0]["replaces"], {"via": manual.prior, "hour": hour})

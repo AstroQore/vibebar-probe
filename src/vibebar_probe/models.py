@@ -112,3 +112,4 @@ class ScanResult:
     statuses: dict[str, str]
     skipped_events: int = 0
     truncated_fields: int = 0
+    inherited_events: int = 0

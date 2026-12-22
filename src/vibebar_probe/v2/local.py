@@ -4,7 +4,6 @@ import fcntl
 import os
 import sqlite3
 import stat
-from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -184,54 +183,6 @@ class Local:
                 self.db.execute("DELETE FROM dirty WHERE harness = ? AND hour = ?", (harness, hour))
 
         return skipped
-
-    def missing_legacy_events(self, plan):
-        """Match retained, receipted facts to the events in the actual outgoing records."""
-        groups = set(plan["covered"])
-        owners = defaultdict(set)
-        for harness, hour, body, identity in self.db.execute("""
-            SELECT events.harness, events.hour, events.body, sources.identity FROM events
-            JOIN event_sources ON events.key = event_sources.event_key
-            JOIN sources ON sources.key = event_sources.source AND sources.generation = event_sources.generation
-        """):
-            group = f"{harness}/{hour}"
-            if group in groups:
-                owners[group, body].add(identity)
-
-        counts, totals = Counter(), Counter()
-        for harness, hour, body in self.db.execute(
-            "SELECT harness, hour, body FROM desired WHERE body IS NOT NULL"
-        ):
-            group = f"{harness}/{hour}"
-            if group not in groups:
-                continue
-            for value in wire.parse(body)["events"]:
-                identities = owners[group, wire.canonical(value)]
-                if len(identities) != 1:
-                    continue
-                prefix = (group, next(iter(identities)), value["t"])
-                components = tuple(value[key] for key in ("in", "out", "cr", "cw"))
-                counts[prefix + components] += 1
-                totals[prefix] += sum(components)
-
-        missing = 0
-        total_requirements = defaultdict(list)
-        for group, identity, at, components, total in plan["required"].values():
-            prefix = (group, identity, at)
-            if total is not None:
-                total_requirements[prefix].append(total)
-            else:
-                key = prefix + tuple(components)
-                if counts[key]:
-                    counts[key] -= 1
-                else:
-                    missing += 1
-        for prefix, required in total_requirements.items():
-            # Grok v1 snapshots have only a total. A v2 turn can report
-            # separate model rows; require the same total at that source/time.
-            if totals[prefix] != sum(required):
-                missing += len(required)
-        return missing
 
     def changed_usage(self, *, deletions_only=False, through=None):
         rows = self.db.execute("""

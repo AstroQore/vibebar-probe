@@ -199,6 +199,7 @@ class UsageScanner:
         observed = timestamp(observed_at)
         self.skipped_events = 0
         self.truncated_fields = 0
+        self.inherited_events = 0
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
         statuses: dict[str, str] = {}
@@ -221,7 +222,7 @@ class UsageScanner:
                 statuses[tool] = "locked" if self.v2 and busy else "error"
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 statuses[tool] = "error"
-        return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events, self.truncated_fields)
+        return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events, self.truncated_fields, self.inherited_events)
 
     def _registered(self, tool, path):
         source = _observation(tool, path, self.secret)
@@ -331,6 +332,7 @@ class UsageScanner:
                         if obj.get("type") == "token_usage_record" and isinstance(payload.get("usage"), dict):
                             ordinal = self._ordinal(obj.get("ordinal"))
                             if inherited_cut is not None and ordinal is not None and ordinal < inherited_cut:
+                                self.inherited_events += 1
                                 continue
                             native = payload.get("response_id")
                             native = native.strip() if isinstance(native, str) else None
@@ -381,6 +383,7 @@ class UsageScanner:
                             if lane is not None:
                                 signatures[lane] = signature
                             if inherited or duplicate:
+                                self.inherited_events += int(inherited)
                                 continue
                             if last is not None and (any(last) or baseline is None):
                                 delta = last
@@ -452,6 +455,7 @@ class UsageScanner:
                     by_counts[raw_counts[fact.event_key]].append(index)
                 for fact in file_facts:
                     if fact.event_key in inherited_snapshots:
+                        self.inherited_events += 1
                         continue
                     matching = by_counts[raw_counts[fact.event_key]]
                     if matching:

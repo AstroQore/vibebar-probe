@@ -22,31 +22,6 @@ class HandoffTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.state = self.root / "probe.sqlite3"
 
-    def test_handoff_uses_oldest_unconfirmed_event_and_delivered_coverage(self):
-        state = ProbeState(str(self.state))
-        try:
-            with state.connection:
-                state.connection.execute("INSERT INTO outbox VALUES (1, '{}', 1, 2, 0, 1, NULL)")
-                state.connection.execute("INSERT INTO outbox VALUES (2, '{}', 1, NULL, 1, 1, 'http_410')")
-                for key, date, sequence in (
-                    ("pending", "2030-01-01T12:59:58Z", 2),
-                    ("delivered", "2030-01-01T13:00:01Z", 1),
-                ):
-                    state.connection.execute("INSERT INTO operations VALUES (?, ?, 1, ?)", (
-                        key, json.dumps({"op": "usage_upsert", "tool": "codex", "occurred_at": date}), sequence))
-                state._set_metadata("last_scan_started_at", "2030-01-01T13:01:00Z")
-        finally:
-            state.close()
-        plan = client.legacy_handoff(self.state)
-        self.assertEqual(plan["hour"], "2030-01-01T12:00:00Z")
-        self.assertEqual(plan["covered"], ["codex/2030-01-01T13:00:00Z"])
-        state = ProbeState(str(self.state))
-        try:
-            state.mark_delivered(2)
-        finally:
-            state.close()
-        self.assertEqual(client.legacy_handoff(self.state)["hour"], "2030-01-01T13:00:00Z")
-
     def test_corrupt_replacement_preserves_published_hour(self):
         path = self.root / ".codex/sessions/synthetic.jsonl"
         path.parent.mkdir(parents=True)
@@ -135,7 +110,7 @@ class HandoffTests(unittest.TestCase):
             with patch.object(writer, "sync"), patch.object(writer, "service_heartbeat") as heartbeat, \
                  patch.object(writer, "scan") as scan:
                 self.assertEqual(writer.cycle(), "migration_needs_hour")
-                heartbeat.assert_called_once_with({})
+                heartbeat.assert_called_once_with({}, force=False)
                 scan.assert_not_called()
 
     def test_scan_worker_does_not_use_sqlite_under_a_write_lock(self):

@@ -22,14 +22,10 @@ class WriterReviewTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.settings = SimpleNamespace(home_directory=str(self.root), codex_service_tier=None)
 
-    def test_scan_start_is_the_safe_fully_delivered_boundary(self):
-        path = self.root / "probe.sqlite3"
-        state = ProbeState(str(path))
-        with state.connection:
-            state._set_metadata("last_scan_at", "2030-01-01T13:00:03Z")
-            state._set_metadata("last_scan_started_at", "2030-01-01T12:59:58Z")
-        state.close()
-        self.assertEqual(client.legacy_handoff(path)["hour"], "2030-01-01T12:00:00Z")
+    def test_schedule_uses_second_future_utc_hour(self):
+        start = client.hour_start("2030-01-01T12:00:00Z")
+        self.assertEqual(client.future_hour(start + 600), "2030-01-01T14:00:00Z")
+        self.assertEqual(client.future_hour(start), "2030-01-01T14:00:00Z")
 
     def test_rejoin_preserves_handoff_after_only_device_heartbeat(self):
         workspace, prior = str(uuid4()), str(uuid4())
@@ -43,15 +39,17 @@ class WriterReviewTests(unittest.TestCase):
         ):
             with self.assertRaises(wire.Rejected):
                 client.join(local, invite(), None, config)
-            saved_plan = {"hour": "2030-01-01T12:00:00Z", "covered": []}
+            saved_plan = {"hour": "2030-01-01T12:00:00Z", "mode": "scheduled"}
             with local.db:
                 local.set("joined", str(uuid4()))
                 local.set("status", "revoked")
                 local.set("last_commit", "2030-01-01T12:00:00Z")
                 local.set("head:device", {"head": 1})
                 local.set("migration_plan", saved_plan)
-            with self.assertRaises(wire.Rejected):
-                client.join(local, invite(), None, config)
+            with patch.object(client, "clock", return_value=client.hour_start("2030-01-01T14:00:00Z")):
+                with self.assertRaises(wire.Rejected):
+                    client.join(local, invite(), None, config)
+            self.assertEqual(local.get("migration_usage_floor"), "2030-01-01T14:00:00Z")
             self.assertEqual(local.get("identity")["settings"]["prior"], prior)
             self.assertEqual(local.get("migration_plan"), saved_plan)
 
@@ -98,7 +96,7 @@ class WriterReviewTests(unittest.TestCase):
                          UsageScanner._native_id("grokBuild", event_id="synthetic", model=model))
         self.assertEqual(result.truncated_fields, 1)
 
-    def test_same_hour_sibling_does_not_cover_unreadable_grok_source(self):
+    def test_manual_file_check_flags_missing_grok_and_total_only_rows(self):
         from vibebar_probe.models import UsageFact
         from vibebar_probe.scanner import _observation
 
@@ -128,14 +126,37 @@ class WriterReviewTests(unittest.TestCase):
                 legacy.connection.execute("UPDATE operations SET queued_sequence = 1")
         finally:
             legacy.close()
-        handoff = client.legacy_handoff(self.root / "legacy.sqlite")
+        for count in (1, 2):
+            if count == 2:
+                paths[1].write_text(json.dumps(event) + "\n")
+            with patch("vibebar_probe.scanner.MAX_JSONL_LINE_BYTES", 1024):
+                result = UsageScanner(self.settings, bytes(32), lambda _: 1, v2=True).scan()
+            report = client.legacy_file_check(self.root / "legacy.sqlite", hour, result)
+            self.assertEqual(report["missing_files"], 2 - count)
+            self.assertEqual(report["grok_total_only"], 2)
+            self.assertTrue(report["possible_gap"])
+
+
+    def test_connect_failure_is_known_not_to_have_sent_the_marker(self):
+        with patch.object(client.http.client, "HTTPConnection") as connection:
+            connection.return_value.connect.side_effect = ConnectionRefusedError()
+            with self.assertRaises(client.RequestNotSent):
+                client.Relay("http://127.0.0.1:1").request("POST", "/test", raw=b"{}")
+            connection.return_value.request.assert_not_called()
+
+    def test_prepared_but_unsent_future_intent_can_be_overridden(self):
+        state_path = self.root / "does-not-exist"
         with Local(self.root / "probe.sqlite3.v2") as local:
-            for count in (1, 2):
-                if count == 2:
-                    paths[1].write_text(json.dumps(event) + "\n")
-                plan = local.source_plan()
-                with patch("vibebar_probe.scanner.MAX_JSONL_LINE_BYTES", 1024):
-                    result = UsageScanner(self.settings, bytes(32), plan.register, v2=True).scan()
-                self.assertEqual(result.statuses["grok"], "error" if count == 1 else "ok")
-                local.ingest(result.facts, hour, plan=plan, sources=result.sources)
-                self.assertEqual(local.missing_legacy_events(handoff), 2 - count)
+            local.set("joined", "synthetic")
+            local.set("identity", {"settings": {"prior": "synthetic"}})
+            local.set("migration_plan", {"hour": "2030-01-01T15:00:00Z", "mode": "scheduled"})
+            with local.db:
+                local.db.execute("INSERT INTO pending VALUES ('device', ?, ?)", (b"{}", b"[]"))
+            with patch.object(client, "Writer") as writer, patch.object(
+                client, "clock", return_value=client.hour_start("2030-01-01T12:00:00Z")
+            ):
+                result = client.set_manual_hour(local, state_path, "2030-01-01T14:00:00Z")
+            self.assertEqual(result["migration_hour"], "2030-01-01T14:00:00Z")
+            self.assertFalse(result["legacy_retired"])
+            writer.return_value.send.assert_not_called()
+            self.assertIsNone(local.db.execute("SELECT 1 FROM pending").fetchone())
