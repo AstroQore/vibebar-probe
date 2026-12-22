@@ -28,8 +28,9 @@ class OutboxBatch:
 
 
 class ProbeState:
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, accept_antigravity_partial_replacements: bool = False) -> None:
         target = self.path = Path(path)
+        self.accept_antigravity_partial_replacements = accept_antigravity_partial_replacements
         old_umask = os.umask(0o077)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -118,7 +119,13 @@ class ProbeState:
             )
         else:
             replaced = row["file_identity"] != source.file_identity or source.size < row["size"]
-            if not source.complete:
+            accepted_partial = (not source.complete and replaced and source.tool == "antigravity"
+                                and self.accept_antigravity_partial_replacements
+                                and self.connection.execute(
+                                    "SELECT 1 FROM operations WHERE queued_sequence IS NULL AND instr(operation_json, ?) > 0 LIMIT 1",
+                                    ('"source_key":"' + source.source_key + '"',),
+                                ).fetchone() is None)
+            if not source.complete and not accepted_partial:
                 # Keep the last verified generation and size until a full
                 # read proves a replacement. Never enqueue a speculative reset.
                 return None if replaced else int(row["generation"])
@@ -146,7 +153,7 @@ class ProbeState:
                     "parser_version": 1,
                 }
                 self._upsert_operation(
-                    f"source-reset:{source.source_key}:{generation}", operation, now
+                    f"{'partial-source-reset' if accepted_partial else 'source-reset'}:{source.source_key}:{generation}", operation, now
                 )
         self.connection.commit()
         return generation
@@ -208,9 +215,15 @@ class ProbeState:
     ) -> int | None:
         current = int(time.time()) if now is None else now
         with self.connection:
-            rows = self.connection.execute(
+            resets = self.connection.execute(
                 """SELECT operation_key, operation_json, length(CAST(operation_json AS BLOB)) AS byte_count
-                   FROM operations WHERE queued_sequence IS NULL ORDER BY observed_at, operation_key LIMIT 5000"""
+                   FROM operations WHERE queued_sequence IS NULL AND operation_key GLOB 'partial-source-reset:*'
+                   ORDER BY observed_at, operation_key LIMIT 5000"""
+            ).fetchall()
+            rows = resets + self.connection.execute(
+                """SELECT operation_key, operation_json, length(CAST(operation_json AS BLOB)) AS byte_count
+                   FROM operations WHERE queued_sequence IS NULL AND operation_key NOT GLOB 'partial-source-reset:*'
+                   ORDER BY observed_at, operation_key LIMIT ?""", (5000 - len(resets),)
             ).fetchall()
             last_status = int(self._metadata("last_status_batch_at", "0"))
             if not rows and not force_heartbeat and current - last_status < 300:

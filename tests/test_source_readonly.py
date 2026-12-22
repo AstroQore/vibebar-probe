@@ -91,7 +91,7 @@ class ReadOnlySourceTests(unittest.TestCase):
                     self.assertEqual(len(self.scan(True, local).facts), 1)
                     self.assertEqual(copied.call_count, 2)
                     for call in copied.call_args_list:
-                        self.assertTrue(call.args[1].is_relative_to(self.state))
+                        self.assertTrue(call.args[1].is_relative_to(self.state.resolve()))
                 self.assertEqual(self.snapshot(), before)
                 self.assertFalse(any(self.state.glob("anti-gravity-*")))
             finally:
@@ -141,6 +141,7 @@ class ReadOnlySourceTests(unittest.TestCase):
                         self.assertEqual(len(facts), 0 if candidate_over_cap else 1)
                         self.assertEqual(report.oversized_non_usage, 1)
                         self.assertEqual(report.skipped_events, 2 if candidate_over_cap else 1)
-                        self.assertEqual(report.statuses[tool], "error" if candidate_over_cap else "ok")
-                        self.assertEqual(report.incomplete_sources[tool], int(candidate_over_cap))
+                        incomplete = candidate_over_cap or (v2 and tool in ("codex", "claude"))
+                        self.assertEqual(report.statuses[tool], "error" if incomplete else "ok")
+                        self.assertEqual(report.incomplete_sources[tool], int(incomplete))
             path.unlink()

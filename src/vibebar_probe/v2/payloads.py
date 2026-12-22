@@ -45,20 +45,26 @@ def hour_records(harness, hour, rows):
         value = wire.parse(encoded)
         parser = max(parser, version)
         if value["id"] is None:
-            anonymous.append((local_key, value, len(encoded)))
+            anonymous.append((value["t"], local_key, encoded))
         else:
-            native.setdefault(value["id"], (local_key, value, len(encoded)))
+            native.setdefault(value["id"], (value["t"], local_key, encoded))
 
     prefix = f"-/{harness}/{hour[:13]}/"
     base = {"schema": 1, "kind": "usage_hour", "harness": harness,
             "hour": hour, "parser": parser, "via": None}
     events, used, part = [], 1024, 0
-    for _, value, size in sorted(anonymous + list(native.values()), key=lambda row: (row[1]["t"], row[0])):
+    # Retain compact canonical bytes while sorting an hour. Only the
+    # current output part needs materialized event dictionaries.
+    anonymous.extend(native.values())
+    del native
+    anonymous.sort()
+    for _, _, encoded in anonymous:
+        size = len(encoded)
         if events and used + size + 1 > PART_BYTES:
             identifier = prefix + str(part)
             yield identifier, dict(base, id=identifier, events=events)
             events, used, part = [], 1024, part + 1
-        events.append(value)
+        events.append(wire.parse(encoded))
         used += size + 1
     if events:
         identifier = prefix + str(part)

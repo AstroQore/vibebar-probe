@@ -28,9 +28,9 @@ from .profile import (
     profile_state,
     validate_profile,
 )
-from .scanner import AntigravityCache, UsageScanner
+from .scanner import AntigravityCache, ScanGuard, UsageScanner, clean_antigravity_snapshots, validate_state_directory
 from .state import ProbeState
-from .transport import RelayClient
+from .transport import RelayClient, UploadResult
 from . import __version__
 from .v2 import client as v2, wire
 from .v2.local import Local, database_path, identity_lock
@@ -103,7 +103,9 @@ def parser() -> argparse.ArgumentParser:
     migrate = commands.add_parser("migrate", parents=[shared], help="Choose an explicit UTC handoff hour")
     migrate.add_argument("--from-hour", required=True, metavar="YYYY-MM-DDTHH:00:00Z")
     migrate.add_argument("--accept-gap", action="store_true", help="Proceed despite the reported backfill gaps")
-    commands.add_parser("run-once", parents=[shared])
+    once = commands.add_parser("run-once", parents=[shared])
+    once.add_argument("--accept-antigravity-partial-replacements", action="store_true",
+                      help="Advance v1 source generation for replaced AntiGravity stores with readable rows")
     commands.add_parser("run", parents=[shared])
     commands.add_parser("status", parents=[shared])
     commands.add_parser("self-test", parents=[shared])
@@ -151,6 +153,7 @@ def _cycle(
     follower: CoreKeyFollower | None = None,
     *,
     antigravity_cache: AntigravityCache | None = None,
+    scan_guard: ScanGuard | None = None,
 ) -> tuple[ProbeConfig, dict[str, object]]:
     """Run one scan/enqueue/upload cycle; return the configuration to reuse.
 
@@ -160,16 +163,27 @@ def _cycle(
     """
     if follower is not None:
         config = follower.refresh(config, state)
+    relay = RelayClient(config)
+    upload = relay.upload_ready(state) if state.ready_outbox(limit=1) else UploadResult(0, 0, 0)
     identity = load_identity(identity_path)
-    scanner = UsageScanner(config, identity.identifier_secret, state.register_source,
-                           state_directory=state.path.absolute().parent, antigravity_cache=antigravity_cache)
+    scanner = UsageScanner(
+        config, identity.identifier_secret, state.register_source,
+        state_directory=state.path.absolute().parent, antigravity_cache=antigravity_cache,
+        scan_guard=scan_guard or ScanGuard(state.path),
+    )
     scanned_at = timestamp()
-    result = scanner.scan()
-    changed = state.record_facts(result.facts)
+    observed = changed = 0
+
+    def record(facts):
+        nonlocal observed, changed
+        observed += len(facts)
+        changed += state.record_facts(facts)
+
+    result = scanner.scan(consume=record)
     sources = result.statuses
     scan_summary = {
         "sources": sources,
-        "facts_observed": len(result.facts),
+        "facts_observed": observed,
         "events_skipped": result.skipped_events, "fields_truncated": result.truncated_fields,
         "incomplete_sources": result.incomplete_sources,
         "oversized_non_usage": result.oversized_non_usage,
@@ -186,7 +200,10 @@ def _cycle(
         source_statuses=sources,
         last_scan_at=scanned_at,
     )
-    upload = RelayClient(config).upload_ready(state)
+    if sequence is not None and not upload.deferred and not upload.permanent_errors and upload.delivered < 25:
+        extra = (relay.upload_ready(state, limit=25 - upload.delivered)
+                 if upload.delivered else relay.upload_ready(state))
+        upload = UploadResult(upload.delivered + extra.delivered, extra.deferred, extra.permanent_errors)
     pruned = state.prune(config.replay_days)
     oldest = state.connection.execute("""SELECT last_error FROM outbox WHERE delivered_at IS NULL
         ORDER BY sequence LIMIT 1""").fetchone()
@@ -272,6 +289,7 @@ def main() -> None:
         invitation = args.code or getpass.getpass("VB2 pairing code: ")
         try:
             v2.handshake.parse_invite(invitation.strip())
+            _checked_state_directory(args)
             with identity_lock(args.state), Local(path) as local:
                 summary = v2.join(local, invitation.strip(), args.name, args.config,
                                   announce=lambda line: print(line, flush=True),
@@ -299,6 +317,7 @@ def main() -> None:
     if args.command == "migrate":
         try:
             v2.hour_start(args.from_hour)
+            _checked_state_directory(args)
             wire.require(path.is_file(), "not_configured")
             with identity_lock(args.state), Local(path) as local:
                 summary = v2.set_manual_hour(local, args.state, args.from_hour,
@@ -497,11 +516,20 @@ def _continue_legacy(local, run_legacy, drain, mark_retired=lambda: None):
                 local.set("status", "current")
 
 
+def _checked_state_directory(args):
+    try:
+        home = getattr(args, "home_directory", None) or v2.settings(args.config)["home_directory"]
+    except wire.Rejected:
+        home = "~"
+    return validate_state_directory(Path(args.state).absolute().parent, Path(home).expanduser().resolve())
+
+
 def _run(args, path):
     running, warned = True, False
     follower = CoreKeyFollower(args.config)
     drain = LegacyDrain()
     antigravity_cache = AntigravityCache()
+    scan_guard = None
 
     def stop(_signum, _frame):
         nonlocal running
@@ -515,7 +543,11 @@ def _run(args, path):
         interval = 60
         summary = {"state": "not_configured", "protocol_version": None}
         try:
+            directory = _checked_state_directory(args)
             with identity_lock(args.state):
+                if scan_guard is None:
+                    clean_antigravity_snapshots(directory)
+                    scan_guard = ScanGuard(args.state)
                 def legacy_cycle():
                     nonlocal interval, warned
                     if not warned:
@@ -529,9 +561,12 @@ def _run(args, path):
                         load_identity(args.identity)
                     except (OSError, ValueError, KeyError) as exc:
                         raise wire.Rejected("keys_unavailable") from exc
-                    state = ProbeState(args.state)
+                    state = ProbeState(args.state, accept_antigravity_partial_replacements=getattr(
+                        args, "accept_antigravity_partial_replacements", False
+                    ))
                     try:
-                        _, legacy = _cycle(config, args.identity, state, follower, antigravity_cache=antigravity_cache)
+                        _, legacy = _cycle(config, args.identity, state, follower, antigravity_cache=antigravity_cache,
+                                           scan_guard=scan_guard)
                     finally:
                         state.close()
                     interval = config.scan_interval_seconds
@@ -569,7 +604,7 @@ def _run(args, path):
                                 elif legacy_active and durable != "active":
                                     _legacy_continuation(args.state, "active")
                                 try:
-                                    v2.run_cycle(local, stopping=lambda: not running, antigravity_cache=antigravity_cache)
+                                    v2.run_cycle(local, stopping=lambda: not running, antigravity_cache=antigravity_cache, scan_guard=scan_guard)
                                 finally:
                                     if running and legacy_active:
                                         _continue_legacy(local, attempt_legacy, drain,

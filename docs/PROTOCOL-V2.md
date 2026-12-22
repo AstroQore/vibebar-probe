@@ -148,8 +148,12 @@ The reader never opens the original database in a mode that creates WAL
 sidecars. If source fingerprints change during the copy or an immutable read,
 the scan keeps prior usage and retries the database on a later cycle. The
 daemon caches successful decodes in memory, keyed by database and WAL file
-identity, size, mtime and ctime. The cache holds up to 2,048 databases and
-40,000 rows. It is discarded at restart.
+identity, size, mtime and ctime. The cache stores compressed, decoded results for up to 4,096 databases and
+8 MiB of compressed data, with a 2 MiB decoded limit per entry. It is
+discarded at restart. Stable entries are not displaced by a sequential
+scan beyond the cache budget. Startup clears private snapshots whose probe
+PID is gone, and old untagged snapshots after 24 hours. The state directory
+must be outside every allowlisted source tree.
 
 AntiGravity uses an absolute request time, a matching model step, or the
 trajectory start plus relative milliseconds, in that order. Cache reads are
@@ -160,7 +164,10 @@ reading its siblings. A partial replacement keeps the previous generation.
 In both protocols, the Grok, Codex and Claude readers check long JSONL
 lines for usage-related markers. Large lines without them increment
 `oversized_non_usage` and do not affect source completeness. Candidate
-lines up to 64 MiB are parsed; a candidate over the cap or an unreadable
+lines are capped at 16 MiB. At 1 MiB the scanner projects away long string
+values unrelated to usage before JSON decoding and limits the retained
+JSON to 2 MiB. Oversized retained fields, a candidate above the input cap,
+or an unreadable
 file counts as incomplete. A malformed framed row increments
 `events_skipped` and leaves later rows readable. An unfinished tail is
 retried on the next scan. A damaged or incomplete replacement does not
@@ -174,6 +181,26 @@ observations. Codex deduplicates copied plain rollouts across live and
 archived directories. Compressed `.jsonl.zst` rollouts and guardian copies
 are outside this reader. Claude keeps the final update for a response within
 a transcript. These counting and deduplication rules apply only to v2.
+
+The v1 daemon sends ready outbox batches before scanning and streams facts
+to its ledger by harness. Only one queued envelope is read for upload at a
+time. v2 stages normalized facts in a private temporary file under its
+state directory before applying the scan to the ledger. It sorts encoded
+hour rows and materializes only the current output part. A v2 Codex or
+Claude file with malformed rows reports incomplete while retaining the
+readable facts. A durable scan guard quarantines the inode of a large JSON row that
+was being parsed when the previous process exited. Status marks that file
+incomplete while other sources and the v1 outbox continue. Replace that
+file, or stop the probe and remove the profile's `probe.sqlite3.scan-guard`
+after investigating the offending input.
+
+An incomplete replacement AntiGravity database preserves its previous
+generation by default. For an inspected replacement with some readable
+rows, `run-once --accept-antigravity-partial-replacements` can advance
+the v1 generation explicitly. This can omit unresolved rows; the source
+continues to report incomplete. Any older unbatched facts for the same
+source must queue first. The new source reset precedes its new facts and
+existing sealed outbox sequences stay intact.
 
 The AntiGravity v1 producer keeps the existing event key for each request.
 It reports parser version 4, queues recovered facts and corrections at new

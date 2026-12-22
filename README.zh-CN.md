@@ -93,6 +93,12 @@ v1 已冻结，在已纳管机器上继续使用原配置与 outbox。
 
 v1 和 v2 都读取 AntiGravity 相对时间和逐请求缓存量。v1 会用新批次补传恢复的用量，并用同一事件键更正旧值。Grok 的上下文总量不会进入 v2；Grok、Claude 和 Codex 的 v1 解析规则保持原样。部分文件未读成功时可查看 `incomplete_sources`。
 
+### 升级服务内存上限
+
+新版默认和具名实例单元均设置 `MemoryMax=512M`。随包更新器会替换两个已安装的
+单元文件，重新加载 systemd 并重启活跃实例。现有 drop-in 和父 slice 的限制仍然
+生效，探针也继续按旧的 256 MiB 上限做内存预算。
+
 ### 来源排障
 
 AntiGravity 可从只读挂载读取已关闭的 WAL 数据库，来源目录不会生成 SQLite
@@ -100,7 +106,7 @@ AntiGravity 可从只读挂载读取已关闭的 WAL 数据库，来源目录不
 或复制期间发生变化时，查看 `incomplete_sources`，上一轮用量会保留。
 
 Grok、Codex 和 Claude 的超长行会先检查用量标记。没有用量标记的行跳过并计入
-`oversized_non_usage`，来源仍可完整。可能承载用量的行按 64 MiB 上限解析；
+`oversized_non_usage`，来源仍可完整。可能承载用量的行按 16 MiB 上限解析；
 候选行超限、文件无法读取或行尾尚未写完时标为不完整。单条损坏的完整行计入
 `events_skipped`，后续行继续读取。
 

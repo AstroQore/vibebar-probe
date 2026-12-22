@@ -2,16 +2,19 @@
 
 from collections import Counter
 import fcntl
+import json
+import tempfile
 import os
 import sqlite3
 import stat
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 
 from . import wire
 from .payloads import HARNESSES, event, hour_records, utc_hour
 from ..profile import ensure_directory
+from ..models import UsageFact
 
 
 def database_path(state):
@@ -31,6 +34,24 @@ def identity_lock(state):
         yield
     finally:
         os.close(descriptor)
+
+
+@contextmanager
+def usage_spool(directory):
+    """Stage normalized facts while a worker scans and the writer owns SQLite."""
+    with tempfile.TemporaryFile(dir=directory) as handle:
+        keys = tuple(field.name for field in fields(UsageFact))
+
+        def store(facts):
+            for fact in facts:
+                handle.write(wire.canonical([getattr(fact, key) for key in keys]) + b"\n")
+
+        def read():
+            handle.seek(0)
+            for row in handle:
+                yield UsageFact(*json.loads(row))
+
+        yield store, read
 
 
 class Local:
@@ -61,7 +82,7 @@ class Local:
                 key TEXT PRIMARY KEY, harness TEXT NOT NULL, hour TEXT NOT NULL,
                 parser INTEGER NOT NULL, body BLOB NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS event_hours ON events(harness, hour);
+            CREATE INDEX IF NOT EXISTS event_hours_key ON events(harness, hour, key);
             CREATE INDEX IF NOT EXISTS event_expiry ON events(hour);
             CREATE TABLE IF NOT EXISTS dirty (
                 harness TEXT NOT NULL, hour TEXT NOT NULL, PRIMARY KEY(harness, hour)

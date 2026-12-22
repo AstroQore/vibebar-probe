@@ -9,7 +9,7 @@ TOOLS = {"codex", "claude", "antigravity", "grok"}
 ACCOUNTING = {"exact", "cumulative_delta", "inferred", "total_only_estimate"}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UsageFact:
     source_key: str
     source_generation: int
@@ -95,7 +95,7 @@ class UsageFact:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SourceObservation:
     tool: str
     path: str

@@ -40,7 +40,12 @@ class RelayClient:
             f"{self.config.relay_url}/v1/workspaces/"
             f"{self.config.workspace_id}/streams/ingest/batches"
         )
-        for batch in state.ready_outbox(limit=limit, force_retry=force_retry):
+        # Hold one sealed envelope at a time even during a large recovery.
+        for _ in range(limit):
+            ready = state.ready_outbox(limit=1, force_retry=force_retry)
+            if not ready:
+                break
+            batch = ready[0]
             request = urllib.request.Request(
                 endpoint,
                 data=canonical_json(batch.envelope),

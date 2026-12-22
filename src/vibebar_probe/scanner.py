@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import codecs
+import errno
 import hashlib
 import hmac
 import json
@@ -9,12 +11,14 @@ import re
 import sqlite3
 import shutil
 import tempfile
+import time
+import zlib
 from collections import Counter, OrderedDict, defaultdict, deque
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISREG
 from threading import Lock
 from typing import Any, Callable, Iterable
 from urllib.parse import quote
@@ -30,7 +34,18 @@ logger = logging.getLogger(__name__)
 
 GenerationResolver = Callable[[SourceObservation], int | tuple[SourceObservation, int] | None]
 MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024
-MAX_USAGE_LINE_BYTES = 64 * 1024 * 1024
+MAX_USAGE_LINE_BYTES = 16 * 1024 * 1024
+PROJECT_USAGE_AT_BYTES = 1024 * 1024
+MAX_PROJECTED_USAGE_BYTES = 2 * 1024 * 1024
+JSON_STRING_SPECIAL = re.compile(rb'["\\\x00-\x1f]')
+JSON_QUOTE = re.compile(rb'"')
+JSON_HEX = re.compile(rb"[0-9a-fA-F]{4}")
+USAGE_TEXT_KEYS = frozenset({
+    b"type", b"model", b"model_name", b"modelId", b"model_id", b"sessionUpdate",
+    b"sessionId", b"session_id", b"id", b"response_id", b"eventId", b"requestId",
+    b"ordinal", b"timestamp", b"agentTimestampMs", b"service_tier", b"speed",
+    b"limit_id", b"stop_reason", b"other", b"thread_source",
+})
 USAGE_MARKERS = {
     "codex": (b'"token_count"', b'"token_usage_record"', b'"session_meta"',
               b'"turn_context"', b'"task_started"', b'"thread_settings_applied"'),
@@ -121,24 +136,28 @@ def _jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
     descriptor = _open_regular(path)
     if descriptor is None:
         return
-    with os.fdopen(descriptor, "rb") as handle:
-        while True:
-            offset = handle.tell()
-            line = handle.readline(MAX_JSONL_LINE_BYTES + 1)
-            if not line or not line.endswith(b"\n"):
-                if len(line) <= MAX_JSONL_LINE_BYTES:
-                    return
-                while line and not line.endswith(b"\n"):
-                    line = handle.readline(MAX_JSONL_LINE_BYTES + 1)
-                continue
-            if len(line) > MAX_JSONL_LINE_BYTES:
-                continue
-            try:
-                value = json.loads(line)
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(value, dict):
-                yield offset, value
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
+            while True:
+                offset = handle.tell()
+                line = handle.readline(MAX_JSONL_LINE_BYTES + 1)
+                if not line or not line.endswith(b"\n"):
+                    if len(line) <= MAX_JSONL_LINE_BYTES:
+                        return
+                    while line and not line.endswith(b"\n"):
+                        line = handle.readline(MAX_JSONL_LINE_BYTES + 1)
+                    continue
+                if len(line) > MAX_JSONL_LINE_BYTES:
+                    continue
+                try:
+                    value = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(value, dict):
+                    yield offset, value
+
+    except OSError as error:
+        raise ParserError("model timeline unreadable") from error
 
 
 @dataclass
@@ -148,21 +167,94 @@ class UsageRead:
     incomplete: bool = False
 
 
-def _usage_jsonl(path, markers, read):
+class UsageProjectionError(ValueError):
+    pass
+
+
+def _project_large_usage_row(line):
+    """Remove long, unused string values before Python decodes the JSON.
+
+    Keep structure, all keys, and every field the usage readers consult.
+    Refuse oversized retained fields and structures instead of guessing.
+    """
+    prefix = 0
+    result = bytearray()
+    key = None
+    cursor = 0
+    while True:
+        quote_match = JSON_QUOTE.search(line, cursor)
+        if quote_match is None:
+            break
+        start = quote_match.start()
+        cursor = quote_match.end()
+        while True:
+            match = JSON_STRING_SPECIAL.search(line, cursor)
+            if match is None:
+                raise ValueError("unterminated JSON string")
+            cursor = match.end()
+            character = match[0]
+            if character == b'"':
+                break
+            if character != b"\\" or cursor >= len(line):
+                raise ValueError("invalid JSON string")
+            escape = line[cursor]
+            cursor += 1
+            if escape == ord("u"):
+                if not JSON_HEX.match(line, cursor):
+                    raise ValueError("invalid JSON unicode escape")
+                cursor += 4
+            elif escape not in b'"\\/bfnrt':
+                raise ValueError("invalid JSON escape")
+        end = cursor
+        separator = end
+        while separator < len(line) and line[separator] in b" \t\r\n":
+            separator += 1
+        is_key = separator < len(line) and line[separator] == ord(":")
+        if is_key:
+            if end - start > 4096:
+                raise UsageProjectionError("large JSON key")
+            key = json.loads(bytes(line[start:end])).encode("utf-8", "surrogatepass")
+        elif end - start > 4096:
+            if key in USAGE_TEXT_KEYS:
+                raise UsageProjectionError("large retained usage field")
+            # Validate UTF-8 without decoding the whole discarded value
+            # into one potentially four-byte-wide Python string.
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            for offset in range(start, end, 65536):
+                decoder.decode(line[offset:min(offset + 65536, end)])
+            decoder.decode(b"", final=True)
+            if len(result) + start - prefix + 2 > MAX_PROJECTED_USAGE_BYTES:
+                raise UsageProjectionError("large retained usage structure")
+            result.extend(memoryview(line)[prefix:start])
+            result.extend(b'""')
+            prefix = end
+    if len(result) + len(line) - prefix > MAX_PROJECTED_USAGE_BYTES:
+        raise UsageProjectionError("large retained usage structure")
+    result.extend(memoryview(line)[prefix:])
+    return result
+
+
+def _usage_jsonl(path, markers, read, guard=None):
     """Bounded framing, with a second read only for large candidate records."""
     descriptor = _open_regular(path)
     if descriptor is None:
         raise ParserError("source unreadable")
-    soft_limit = min(MAX_JSONL_LINE_BYTES, MAX_USAGE_LINE_BYTES)
+    soft_limit = min(MAX_JSONL_LINE_BYTES, MAX_USAGE_LINE_BYTES, PROJECT_USAGE_AT_BYTES)
     overlap = max(map(len, markers)) - 1
     try:
         with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            key = f"{info.st_dev}:{info.st_ino}"
+            if guard and guard.blocked(key):
+                raise ParserError("quarantined after an interrupted large-row parse")
+            scratch = None
             while True:
                 offset = handle.tell()
                 line = handle.readline(soft_limit + 1)
                 if not line:
                     return
-                if len(line) > soft_limit:
+                large = len(line) > soft_limit
+                if large:
                     candidate = any(marker in line for marker in markers)
                     suffix = line[-overlap:]
                     while not line.endswith(b"\n"):
@@ -181,22 +273,38 @@ def _usage_jsonl(path, markers, read):
                         read.skipped += 1
                         read.incomplete = True
                         continue
-                    handle.seek(offset)
-                    line = handle.read(end - offset)
-                    if len(line) != end - offset or not line.endswith(b"\n"):
-                        raise ParserError("source changed while reading a long usage row")
                 if not line.endswith(b"\n"):
                     read.incomplete = True
                     return
                 try:
-                    value = json.loads(line)
+                    with guard.processing(key) if guard and (large or len(line) >= PROJECT_USAGE_AT_BYTES) else nullcontext():
+                        if large:
+                            if guard:
+                                scratch = guard.buffer()
+                            elif scratch is None:
+                                scratch = bytearray(MAX_USAGE_LINE_BYTES)
+                            handle.seek(offset)
+                            with memoryview(scratch)[:end - offset] as raw:
+                                if handle.readinto(raw) != len(raw) or raw[-1] != 10:
+                                    raise UsageProjectionError("source changed while reading a long usage row")
+                                line = _project_large_usage_row(raw) if len(raw) >= PROJECT_USAGE_AT_BYTES else bytes(raw)
+                        elif len(line) >= PROJECT_USAGE_AT_BYTES:
+                            line = _project_large_usage_row(line)
+                        value = json.loads(line)
+                except UsageProjectionError:
+                    read.skipped += 1
+                    read.incomplete = True
+                    continue
                 except (ValueError, RecursionError):
                     read.skipped += 1
                     continue
+                finally:
+                    del line
                 if isinstance(value, dict):
                     yield offset, value
                 else:
                     read.skipped += 1
+                del value
     except OSError as error:
         raise ParserError("source unreadable") from error
 
@@ -252,34 +360,133 @@ class _ClaudeCandidate:
     source_key: str
 
 
+SOURCE_ROOTS = (
+    ".codex/sessions", ".codex/archived_sessions", ".claude/projects", ".config/claude/projects",
+    ".grok/sessions", ".gemini/antigravity/conversations", ".gemini/antigravity-cli/conversations",
+    ".gemini/antigravity-ide/conversations",
+)
+
+
+def validate_state_directory(directory, home):
+    directory = directory.resolve()
+    if any(directory.is_relative_to((home / root).resolve()) for root in SOURCE_ROOTS):
+        raise ValueError("probe state directory must be outside all usage source roots")
+    return directory
+
+
+class ScanGuard:
+    """Quarantine the inode of a large parse interrupted by process death."""
+
+    def __init__(self, state_path):
+        self.path = Path(str(state_path) + ".scan-guard")
+        self.state = {"active": None, "blocked": []}
+        self.lock = Lock()
+        self.scratch = None
+        descriptor = _open_regular(self.path)
+        if descriptor is not None:
+            with os.fdopen(descriptor, "rb") as handle:
+                self.state = json.loads(handle.read(65536))
+        if self.state["active"] is not None:
+            self.state["blocked"] = (self.state["blocked"] + [self.state["active"]])[-128:]
+            self.state["active"] = None
+            self._save()
+
+    def _save(self):
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=".scan-guard-", delete=False) as handle:
+            stage = Path(handle.name)
+            handle.write(json.dumps(self.state).encode("ascii"))
+        try:
+            stage.replace(self.path)
+        finally:
+            stage.unlink(missing_ok=True)
+
+    def blocked(self, key):
+        return key in self.state["blocked"]
+
+    def buffer(self):
+        if self.scratch is None:
+            self.scratch = bytearray(MAX_USAGE_LINE_BYTES)
+        return self.scratch
+
+    @contextmanager
+    def processing(self, key):
+        with self.lock:
+            self.state["active"] = key
+            self._save()
+            try:
+                yield
+            finally:
+                self.state["active"] = None
+                self._save()
+
+
 class AntigravityCache:
-    """Bounded in-memory cache of decoded, stable source snapshots."""
+    """Compact decoded snapshots, bounded by compressed bytes and entries."""
+
+    MAX_BYTES = 8 * 1024 * 1024
+    MAX_ENTRY_BYTES = 2 * 1024 * 1024
+    MAX_ENTRIES = 4096
 
     def __init__(self):
-        self.entries = OrderedDict()
-        self.rows = 0
+        self.entries = {}
+        self.bytes = 0
         self.lock = Lock()
 
     def get(self, path, fingerprint):
         with self.lock:
             entry = self.entries.get(path)
-            if entry and entry[0] == fingerprint:
-                self.entries.move_to_end(path)
-                return entry[1]
-            return None
+        if entry and entry[0] == fingerprint:
+            return json.loads(zlib.decompress(entry[1]))
+        return None
 
     def put(self, path, fingerprint, rows):
+        encoded = json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        if len(encoded) > self.MAX_ENTRY_BYTES:
+            return
+        packed = zlib.compress(encoded, level=1)
         with self.lock:
             previous = self.entries.pop(path, None)
             if previous:
-                self.rows -= len(previous[1])
-            if len(rows) > 40_000:
-                return
-            while self.entries and (len(self.entries) >= 2048 or self.rows + len(rows) > 40_000):
-                _, (_, evicted) = self.entries.popitem(last=False)
-                self.rows -= len(evicted)
-            self.entries[path] = fingerprint, rows
-            self.rows += len(rows)
+                self.bytes -= len(previous[1])
+            # Avoid evicting an entire warm cache on each sequential scan.
+            if len(self.entries) < self.MAX_ENTRIES and self.bytes + len(packed) <= self.MAX_BYTES:
+                self.entries[path] = fingerprint, packed
+                self.bytes += len(packed)
+
+    def prune(self, discovered):
+        with self.lock:
+            for path in self.entries.keys() - discovered:
+                self.bytes -= len(self.entries.pop(path)[1])
+
+
+def clean_antigravity_snapshots(directory):
+    """Remove private snapshots of dead processes, never follow a symlink."""
+    directory = directory.resolve()
+    if not directory.is_dir():
+        return
+    for path in directory.iterdir():
+        match = re.fullmatch(r"anti-gravity-(?:(\d+)-)?[a-z0-9_]{8}", path.name)
+        if not match:
+            continue
+        try:
+            info = path.lstat()
+            if not S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                continue
+            if match[1] is None:
+                # Older builds did not tag snapshots with their PID.
+                if time.time() - info.st_mtime < 86400:
+                    continue
+            else:
+                try:
+                    os.kill(int(match[1]), 0)
+                except OSError as error:
+                    if error.errno != errno.ESRCH:
+                        continue
+                else:
+                    continue
+            shutil.rmtree(path)
+        except (OSError, OverflowError):
+            logger.warning("could not remove an old AntiGravity snapshot")
 
 
 def _file_fingerprint(path, *, optional=False):
@@ -315,7 +522,7 @@ def _antigravity_snapshot(path, state_directory, fingerprint):
         return
     if state_directory is None or state_directory.resolve().is_relative_to(path.parent.resolve()):
         raise OSError("AntiGravity WAL snapshot requires a separate probe state directory")
-    with tempfile.TemporaryDirectory(prefix="anti-gravity-", dir=state_directory) as directory:
+    with tempfile.TemporaryDirectory(prefix=f"anti-gravity-{os.getpid()}-", dir=state_directory) as directory:
         snapshot = Path(directory) / "snapshot.db"
         _copy_snapshot_file(path, snapshot)
         _copy_snapshot_file(path.with_name(path.name + "-wal"), snapshot.with_name(snapshot.name + "-wal"))
@@ -337,17 +544,19 @@ class UsageScanner:
         rollout_copies=None,
         state_directory: Path | None = None,
         antigravity_cache: AntigravityCache | None = None,
+        scan_guard: ScanGuard | None = None,
     ) -> None:
         self.config = config
         self.v2 = v2
         self.rollout_copies = rollout_copies or {}
-        self.state_directory = Path(state_directory) if state_directory is not None else None
+        self.home = Path(config.home_directory).resolve()
+        self.state_directory = validate_state_directory(Path(state_directory), self.home) if state_directory is not None else None
+        self.scan_guard = scan_guard
         self.antigravity_cache = antigravity_cache or AntigravityCache()
         self.secret = identifier_secret
         self.generation = generation
-        self.home = Path(config.home_directory).resolve()
 
-    def scan(self, observed_at: datetime | None = None) -> ScanResult:
+    def scan(self, observed_at: datetime | None = None, *, consume=None) -> ScanResult:
         observed = timestamp(observed_at)
         self.skipped_events = 0
         self.truncated_fields = 0
@@ -366,9 +575,6 @@ class UsageScanner:
         ):
             try:
                 tool_facts, tool_sources, status = callback(observed)
-                facts.extend(tool_facts)
-                sources.extend(tool_sources)
-                statuses[tool] = "error" if self.incomplete_sources.get(tool) else status
             except sqlite3.OperationalError as error:
                 code = getattr(error, "sqlite_errorcode", 0) or 0
                 # 5 and 6 are SQLITE_BUSY and SQLITE_LOCKED; sqlite3 names them only from Python 3.11.
@@ -377,6 +583,14 @@ class UsageScanner:
                 statuses[tool] = "locked" if self.v2 and busy else "error"
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 statuses[tool] = "error"
+            else:
+                if consume is None:
+                    facts.extend(tool_facts)
+                else:
+                    consume(tool_facts)
+                del tool_facts
+                sources.extend(tool_sources)
+                statuses[tool] = "error" if self.incomplete_sources.get(tool) else status
         return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events, self.truncated_fields, self.inherited_events, self.incomplete_sources, self.omitted_total_only, self.oversized_non_usage)
 
     def _usage_rows(self, path, tool, read):
@@ -384,7 +598,7 @@ class UsageScanner:
         if tool == "grok" and not self.v2:
             markers += (b'"totalTokens"',)
         try:
-            yield from _usage_jsonl(path, markers, read)
+            yield from _usage_jsonl(path, markers, read, self.scan_guard)
         finally:
             self.skipped_events += read.skipped
             self.oversized_non_usage += read.oversized_non_usage
@@ -651,7 +865,7 @@ class UsageScanner:
                 _skip_source("codex", source, error)
                 incomplete += 1
                 continue
-            incomplete += read.incomplete
+            incomplete += read.incomplete or (self.v2 and read.skipped > 0)
             if self.v2:
                 sources.append(replace(source, complete=not read.incomplete and not read.skipped))
                 seen_files.add(source.file_identity)
@@ -773,7 +987,7 @@ class UsageScanner:
                 _skip_source("claude", source, error)
                 incomplete += 1
                 continue
-            incomplete += read.incomplete
+            incomplete += read.incomplete or (self.v2 and read.skipped > 0)
             if self.v2:
                 sources.append(replace(source, complete=not read.incomplete and not read.skipped))
             candidates = dict(file_candidates).items() if self.v2 else file_candidates
@@ -817,7 +1031,7 @@ class UsageScanner:
                 fallback_model = self._grok_session_model(path.parent) or "grok-build"
                 try:
                     timeline = self._grok_timeline(path.parent)
-                except ParserError:
+                except (ParserError, OSError):
                     timeline = []
                 for offset, obj in self._usage_rows(path, "grok", read):
                     params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
@@ -1051,6 +1265,8 @@ class UsageScanner:
         ]
         files = sorted({path for root in roots for path in self._files("antigravity", root, suffix=".db")})
         pb_exists = any(self._files("antigravity", root, suffix=".pb") for root in roots)
+        if not self.incomplete_sources.get("antigravity"):
+            self.antigravity_cache.prune(set(files))
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
         incomplete = 0
@@ -1071,6 +1287,9 @@ class UsageScanner:
                 if not any((decoded["input"], decoded["output"], decoded["cache"])):
                     continue
                 decoded_rows.append((row_index, decoded))
+            if not complete and not decoded_rows:
+                incomplete += 1
+                continue
             try:
                 source, generation = self._registered("antigravity", path, complete=complete)
             except OSError:
@@ -1116,8 +1335,7 @@ class UsageScanner:
             rows = self._read_antigravity_snapshot(snapshot, options)
         if not (fingerprint[1] and fingerprint[1][2]) and _database_fingerprint(path) != fingerprint:
             raise OSError("AntiGravity database changed during immutable read")
-        if all(decoded is not None for _, decoded in rows):
-            self.antigravity_cache.put(path, fingerprint, rows)
+        self.antigravity_cache.put(path, fingerprint, rows)
         return rows
 
     @staticmethod

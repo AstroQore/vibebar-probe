@@ -22,9 +22,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from .. import __version__
 from ..canonical import timestamp
 from ..state import _parse_timestamp
-from ..scanner import UsageScanner
+from ..scanner import ScanGuard, UsageScanner, validate_state_directory
 from . import handshake, records, roster, wire
-from .local import Local, database_path
+from .local import Local, database_path, usage_spool
 from .payloads import HARNESSES, utc_hour
 from .usage import hour_start
 
@@ -368,6 +368,7 @@ def join(local, invitation, name, config_path, announce=print, pause=time.sleep,
         scan = settings(config_path)
         if home_directory is not None:
             scan["home_directory"] = os.path.abspath(os.path.expanduser(home_directory))
+        validate_state_directory(Path(local.path).absolute().parent, Path(scan["home_directory"]).resolve())
         identity = {
             "workspace": invite["workspace"], "relay": invite["relay"], "pairing": pairing,
             "genesis": invite["genesis_hash"], "name": name or "VibeBar Probe",
@@ -745,18 +746,20 @@ class Writer:
         pending = self.local.db.execute("SELECT 1 FROM pending WHERE collection = 'device'").fetchone()
         return self.send("device") if pending else self.heartbeat(sources, now)
 
-    def scan(self, config, *, allow_heartbeat=True, stopping=None):
+    def scan(self, config, *, allow_heartbeat=True, stopping=None, consume=None):
         stopping = stopping or self.stopping
         plan = self.local.source_plan()
         copies = dict(self.local.db.execute("SELECT source, digest FROM rollout_copies"))
         task = Future()
         def collect():
             try:
-                result = UsageScanner(
+                scanner = UsageScanner(
                     config, getattr(self, "scan_secret", self.secret), plan.register, v2=True, rollout_copies=copies,
                     state_directory=Path(self.local.path).absolute().parent,
                     antigravity_cache=getattr(self, "antigravity_cache", None),
-                ).scan()
+                    scan_guard=getattr(self, "scan_guard", None),
+                )
+                result = scanner.scan(consume=consume) if consume is not None else scanner.scan()
                 task.set_result((result, plan))
             except BaseException as exc:
                 task.set_exception(exc)
@@ -829,11 +832,15 @@ class Writer:
             if marker_only:
                 return "migration_draining_v1" if not self.local.get("legacy_retired") else "current"
 
-        result, sources_plan = self.scan(config, allow_heartbeat=relay_error is None)
-        floor = max((plan or {}).get("hour", ""), self.local.get("migration_usage_floor") or "")
-        cutoff = max(floor, utc_hour(int(clock()) - 400 * 86400))
-        skipped = result.skipped_events + self.local.ingest(
-            result.facts, cutoff, plan=sources_plan, sources=result.sources)
+        directory = validate_state_directory(Path(self.local.path).absolute().parent,
+                                             Path(config.home_directory).resolve())
+        with usage_spool(directory) as (store, read):
+            result, sources_plan = self.scan(config, allow_heartbeat=relay_error is None, consume=store)
+            store(result.facts)
+            floor = max((plan or {}).get("hour", ""), self.local.get("migration_usage_floor") or "")
+            cutoff = max(floor, utc_hour(int(clock()) - 400 * 86400))
+            skipped = result.skipped_events + self.local.ingest(
+                read(), cutoff, plan=sources_plan, sources=result.sources)
         sources = {HARNESSES[tool]: value for tool, value in result.statuses.items()}
         with self.local.db:
             self.local.set("sources", sources)
@@ -904,13 +911,14 @@ def normalize_handoff(local):
         local.db.executemany("DELETE FROM meta WHERE key = ?", ((key,) for key in old_keys))
 
 
-def run_cycle(local, *, stopping=lambda: False, marker_only=False, antigravity_cache=None):
+def run_cycle(local, *, stopping=lambda: False, marker_only=False, antigravity_cache=None, scan_guard=None):
     if local.get("status") not in STOPPED:
         try:
             normalize_handoff(local)
             writer = Writer(local)
             writer.stopping = stopping
             writer.antigravity_cache = antigravity_cache
+            writer.scan_guard = scan_guard
             state = writer.cycle(marker_only=marker_only)
         except RelayError as exc:
             state = "revoked" if exc.status == 401 else "relay_unreachable" if exc.status >= 500 else "relay_rejected"

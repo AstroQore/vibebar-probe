@@ -120,6 +120,13 @@ event keys for existing facts. v2 counts completed Grok turns and omits
 context-size totals, which v1 historically counted. The v1 Grok, Claude,
 and Codex parsers retain their existing rules.
 
+### Upgrading the service memory limit
+
+The bundled default and named-profile units now set `MemoryMax=512M`.
+The bundled updater replaces both installed unit files, reloads systemd,
+and restarts the active units. Existing drop-ins and parent slice limits
+still apply. The scanner is budgeted for the old 256 MiB limit as well.
+
 ### Source troubleshooting
 
 AntiGravity reads closed WAL databases from read-only mounts without
@@ -129,7 +136,7 @@ unreadable or changing database remains in `incomplete_sources`.
 
 Grok, Codex and Claude skip oversized lines without usage-related markers.
 `oversized_non_usage` tracks those skips without setting source error.
-Possible usage lines are read up to 64 MiB. An oversized candidate, an
+Possible usage lines are read up to 16 MiB. An oversized candidate, an
 unreadable file or an unfinished line boundary keeps the scan incomplete; malformed framed rows increment
 `events_skipped` and scanning continues.
 

@@ -8,7 +8,7 @@ import unittest
 from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from vibebar_probe import cli
 from vibebar_probe.models import ScanResult, SourceObservation, UsageFact
@@ -31,7 +31,7 @@ class LastReviewTests(unittest.TestCase):
         with Local(self.root / "writer.sqlite") as local:
             writer = client.Writer.__new__(client.Writer)
             writer.local, writer.stopping = local, lambda: False
-            writer.identity = {"settings": {"prior": "synthetic"}}
+            writer.identity = {"settings": {"prior": "synthetic", "home_directory": str(self.root)}}
             with local.db:
                 local.set("migration_plan", {"hour": "2020-01-01T00:00:00Z"})
                 local.set("migration_published", True)
@@ -44,7 +44,7 @@ class LastReviewTests(unittest.TestCase):
             ), patch.object(writer, "scan", return_value=(ScanResult((recent,), (), {}), None)) as scan:
                 with self.assertRaisesRegex(wire.Rejected, "relay_unreachable"):
                     writer.cycle()
-                scan.assert_called_once_with(SimpleNamespace(prior="synthetic"), allow_heartbeat=False)
+                scan.assert_called_once_with(SimpleNamespace(prior="synthetic", home_directory=str(self.root)), allow_heartbeat=False, consume=ANY)
             self.assertEqual(local.db.execute("SELECT key FROM events").fetchall(), [("r" * 32,)])
             self.assertEqual(local.db.execute("SELECT body FROM desired WHERE hour=?", (old.occurred_at,)).fetchone(), (None,))
 

@@ -387,7 +387,7 @@ class StateTests(ProbeFixture):
             input_tokens=10,
         )
         self.assertEqual(self.state.record_facts([fact]), 1)
-        later = UsageFact(**{**fact.__dict__, "observed_at": "2026-08-03T06:02:00Z"})
+        later = replace(fact, observed_at="2026-08-03T06:02:00Z")
         self.assertEqual(self.state.record_facts([later]), 0)
         sequence = self.state.enqueue(
             config=self.config,
