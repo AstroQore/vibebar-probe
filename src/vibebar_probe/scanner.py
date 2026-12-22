@@ -164,12 +164,20 @@ def _jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
             while True:
                 offset = handle.tell()
                 line = handle.readline(GROK_METADATA_BYTES + 1)
-                if not line or not line.endswith(b"\n"):
+                if not line:
+                    return
+                if not line.endswith(b"\n"):
                     if len(line) <= GROK_METADATA_BYTES:
-                        return
-                    return
-                if len(line) > GROK_METADATA_BYTES:
-                    return
+                        return  # a partial last line: still being written
+                    # An over-long line is skipped, not the rest of the file:
+                    # later model changes still apply, as they did in 0.2.1.
+                    while True:
+                        rest = handle.readline(GROK_METADATA_BYTES + 1)
+                        if not rest:
+                            return
+                        if rest.endswith(b"\n"):
+                            break
+                    continue
                 try:
                     value = json.loads(line)
                 except (ValueError, RecursionError):
