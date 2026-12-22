@@ -159,15 +159,18 @@ def legacy_handoff(state_path, *, override=None):
         with sqlite_read(Path(state_path)) as local, local.db:
             local.db.execute("BEGIN")
             metadata = dict(local.db.execute(
-                "SELECT key, value FROM metadata WHERE key IN ('last_scan_at', 'last_status_batch_at')"
+                "SELECT key, value FROM metadata WHERE key IN ('last_scan_at', 'last_scan_started_at', 'last_status_batch_at')"
             ))
             pending = []
-            delivered = set()
+            delivered = {}
             seen_batches = set()
             all_hours = []
-            for raw, sequence, receipt in local.db.execute("""
-                SELECT operation_json, queued_sequence, outbox.delivered_at FROM operations
-                LEFT JOIN outbox ON outbox.sequence = operations.queued_sequence
+            sources = {key: (identity, generation) for key, identity, generation in local.db.execute(
+                "SELECT source_key, file_identity, generation FROM sources"
+            )}
+            for key, raw, sequence, receipt in local.db.execute("""
+                SELECT operation_key, operation_json, queued_sequence, outbox.delivered_at
+                FROM operations LEFT JOIN outbox ON outbox.sequence = operations.queued_sequence
             """):
                 operation = json.loads(raw)
                 if sequence is not None:
@@ -176,12 +179,20 @@ def legacy_handoff(state_path, *, override=None):
                 if kind == "source_reset":
                     continue
                 wire.require(kind == "usage_upsert", "migration_needs_hour")
-                hour = utc_hour(_parse_timestamp(operation["occurred_at"]))
+                at = _parse_timestamp(operation["occurred_at"])
+                hour = utc_hour(at)
                 all_hours.append(hour)
                 if receipt is None:
                     pending.append(hour)
                 else:
-                    delivered.add(HARNESSES[operation["tool"]] + "/" + hour)
+                    tokens = operation.get("tokens") or {}
+                    components = [tokens.get(name) for name in ("input", "output", "cache_read", "cache_creation")]
+                    total = tokens.get("total_only")
+                    identity, generation = sources.get(operation.get("source_key"), (None, None))
+                    if operation.get("source_generation") != generation:
+                        identity = None
+                    group = HARNESSES[operation["tool"]] + "/" + hour
+                    delivered[key] = [group, identity, at, components, total]
             # Old envelopes may contain only a heartbeat. If a pending
             # envelope has lost its operation links, err toward replaying the
             # earliest retained hour rather than claiming its data is sent.
@@ -196,10 +207,14 @@ def legacy_handoff(state_path, *, override=None):
                 floor = min(pending)
             elif unlinked:
                 raise wire.Rejected("migration_needs_hour")
-            elif "last_scan_at" in metadata:
-                floor = utc_hour(_parse_timestamp(metadata["last_scan_at"]))
-            elif metadata.get("last_status_batch_at"):
-                floor = utc_hour(int(metadata["last_status_batch_at"]))
+            elif "last_scan_started_at" in metadata:
+                floor = utc_hour(_parse_timestamp(metadata["last_scan_started_at"]))
+            elif "last_scan_at" in metadata or metadata.get("last_status_batch_at"):
+                checkpoint = (_parse_timestamp(metadata["last_scan_at"]) if "last_scan_at" in metadata
+                              else int(metadata["last_status_batch_at"]))
+                # Older releases did not store scan start. Revisit the
+                # retained interval instead of trusting a completion hour.
+                floor = min([utc_hour(checkpoint - 3600), *all_hours])
             elif all_hours:
                 floor = min(all_hours)
             elif not local.db.execute("SELECT 1 FROM outbox LIMIT 1").fetchone():
@@ -208,7 +223,9 @@ def legacy_handoff(state_path, *, override=None):
                 floor = utc_hour(int(time.time()) - 400 * 86400)
             else:
                 raise wire.Rejected("migration_needs_hour")
-            return {"hour": floor, "covered": sorted(key for key in delivered if key.split("/", 1)[1] >= floor)}
+            required = {key: entry for key, entry in delivered.items() if entry[0].split("/", 1)[1] >= floor}
+            return {"hour": floor, "covered": sorted({entry[0] for entry in required.values()}),
+                    "required": required}
     except sqlite3.Error as exc:
         if sqlite_status(exc) == "state_busy":
             raise wire.Rejected("state_busy") from exc
@@ -219,7 +236,7 @@ def legacy_handoff(state_path, *, override=None):
             raise wire.Rejected("migration_needs_hour") from exc
     # Explicit operator choice when v1 receipts are unavailable. Publish the
     # scanned interval before making it replace any unknown bridged history.
-    return {"hour": override, "covered": [], "coverage_unknown": True}
+    return {"hour": override, "covered": [], "required": {}, "coverage_unknown": True}
 
 
 def join(local, invitation, name, config_path, announce=print, pause=time.sleep, home_directory=None, discard_revoked=False):
@@ -248,6 +265,7 @@ def join(local, invitation, name, config_path, announce=print, pause=time.sleep,
                 local.set("status", "revoked")
         identity = None
     if identity is None:
+        previous = local.get("identity") or {}
         scan = settings(config_path)
         if home_directory is not None:
             scan["home_directory"] = os.path.abspath(os.path.expanduser(home_directory))
@@ -258,15 +276,25 @@ def join(local, invitation, name, config_path, announce=print, pause=time.sleep,
             "record_secret": wire.b64(secrets.token_bytes(32)), "settings": scan,
         }
         with local.db:
+            keep = {"legacy_retired"}
+            published_handoff = local.get("migration_published") or (
+                not local.get("migration_plan") and local.get("cutover_hour") and local.get("head:device")
+            )
+            same_workspace = previous.get("workspace") == invite["workspace"]
+            prior = previous.get("settings", {}).get("prior")
+            if same_workspace and prior and not published_handoff:
+                identity["settings"]["prior"] = prior
+                keep.update(("migration_plan", "migration_override"))
             if local.get("status") == "revoked":
-                switched = local.get("last_commit") is not None
-                if switched:
-                    # Never reactivate the legacy producer for a previous cutover.
+                if published_handoff:
                     identity["settings"]["prior"] = None
+                if published_handoff or local.get("head:usage"):
                     local.set("legacy_retired", True)
-                for table in ("sources", "locations", "events", "dirty", "desired", "published", "pending"):
+                for table in ("sources", "locations", "event_sources", "events", "dirty", "desired", "published", "pending"):
                     local.db.execute(f"DELETE FROM {table}")
-            local.db.execute("DELETE FROM meta WHERE key != 'legacy_retired'")
+            local.db.execute(
+                "DELETE FROM meta WHERE key NOT IN (" + ",".join("?" for _ in keep) + ")", tuple(keep)
+            )
             local.set("identity", identity)
     wire.require(all(identity[key] == invite[field] for key, field in (
         ("workspace", "workspace"), ("relay", "relay"), ("genesis", "genesis_hash")
@@ -341,6 +369,8 @@ def status(local):
     state = local.get("status", "pairing_pending" if local.get("legacy_retired") else "not_configured")
     return {"protocol_version": 2, "device_id": local.get("joined"),
             "events_skipped": local.get("events_skipped", 0),
+            "fields_truncated": local.get("fields_truncated", 0),
+            "migration_missing_events": local.get("migration_missing_events", 0),
             "sources": local.get("sources", {}),
             "migration_hour": plan.get("hour"),
             **({"migration_action": "Run migrate --from-hour YYYY-MM-DDTHH:00:00Z"}
@@ -548,7 +578,10 @@ class Writer:
         }
         prior = self.identity["settings"]["prior"]
         plan = self.local.get("migration_plan")
-        if prior and plan and self.local.get("marker_ready") and not self.local.get("migration_rollback"):
+        if prior and plan and (self.local.get("migration_published") or (
+            self.local.get("marker_ready") and self.local.get("marker_coverage_verified")
+            and not self.local.get("migration_rollback")
+        )):
             payload["replaces"] = {"via": prior, "hour": plan["hour"]}
         elif prior and not plan and self.local.get("cutover_hour"):
             payload["replaces"] = {"via": prior, "hour": self.local.get("cutover_hour")}
@@ -564,7 +597,11 @@ class Writer:
         now = int(time.time())
         if not force and now - self.local.get("heartbeat", 0) < INTERVAL - 60:
             return True
-        pending = self.local.db.execute("SELECT 1 FROM pending WHERE collection = 'device'").fetchone()
+        pending = self.local.db.execute("SELECT plaintext FROM pending WHERE collection = 'device'").fetchone()
+        if pending and "replaces" in wire.parse(pending[0])[0][1] and self.local.get("migration_plan"):
+            if not (self.local.get("marker_coverage_verified")
+                    or self.local.get("migration_published")):
+                return False
         return self.send("device") if pending else self.heartbeat(sources, now)
 
     def scan(self, config, *, allow_heartbeat=True, stopping=None):
@@ -609,6 +646,7 @@ class Writer:
                 with self.local.db:
                     self.local.set("migration_rollback", False)
                     self.local.set("marker_ready", False)
+                    self.local.set("marker_coverage_verified", False)
                 return
             # Tombstones are deletions, but they replace the displayed
             # snapshot immediately rather than withholding those deletions.
@@ -654,11 +692,12 @@ class Writer:
             result.facts, cutoff, plan=sources_plan, sources=result.sources)
         sources = {HARNESSES[tool]: value for tool, value in result.statuses.items()}
         grok = [fact.total_only_tokens for fact in result.facts if fact.tool == "grok"]
-        if grok and all(total is not None for total in grok):
+        if sources.get("grokBuild") == "ok" and grok and all(total is not None for total in grok):
             sources["grokBuild"] = "unsupported"
         with self.local.db:
             self.local.set("sources", sources)
             self.local.set("events_skipped", skipped)
+            self.local.set("fields_truncated", result.truncated_fields)
         if relay_error:
             raise relay_error
 
@@ -668,7 +707,7 @@ class Writer:
         if migrating and self.local.get("migration_rollback"):
             self.withdraw_unmarked_usage()
             return "migration_marker_storage_pressure"
-        if migrating and self.local.get("marker_ready"):
+        if migrating and self.local.get("marker_ready") and self.local.get("marker_coverage_verified"):
             if self.service_heartbeat(sources, force=True):
                 if self.local.get("migration_published"):
                     return "current"
@@ -683,8 +722,15 @@ class Writer:
             desired = {f"{harness}/{hour}" for harness, hour in self.local.db.execute(
                 "SELECT DISTINCT harness, hour FROM desired WHERE body IS NOT NULL"
             )}
-            if not groups.issubset(desired):
+            missing = self.local.missing_legacy_events(plan)
+            with self.local.db:
+                self.local.set("migration_missing_events", missing)
+            if missing or not groups.issubset(desired) or plan.get("coverage_unknown"):
+                if self.local.get("head:usage") and self.local.get("head:usage")["count"]:
+                    self.withdraw_unmarked_usage()
                 return "migration_waiting_for_logs"
+            if not device_ready and self.local.get("marker_ready") and not self.local.get("marker_coverage_verified"):
+                return "migration_marker_unverified"
             if not desired:
                 return "migration_waiting_for_usage"
             if not device_ready or not self.local.get("head:device"):
@@ -710,6 +756,7 @@ class Writer:
                 if migrating:
                     with self.local.db:
                         self.local.set("marker_ready", True)
+                        self.local.set("marker_coverage_verified", True)
                     device_ready = self.service_heartbeat(sources, force=True)
                     if self.local.get("migration_rollback"):
                         self.withdraw_unmarked_usage()
@@ -740,9 +787,12 @@ def run_cycle(local, *, legacy_state=None, stopping=lambda: False):
         try:
             identity = local.get("identity") or {}
             prior = identity.get("settings", {}).get("prior")
-            if prior and not local.get("migration_plan") and not local.get("cutover_hour"):
+            previous_plan = local.get("migration_plan") or {}
+            if prior and not local.get("migration_published") and not local.get("cutover_hour") and (
+                "required" not in previous_plan or previous_plan.get("coverage_unknown")
+            ):
                 try:
-                    plan = legacy_handoff(legacy_state, override=local.get("migration_override"))
+                    plan = legacy_handoff(legacy_state, override=previous_plan.get("hour") or local.get("migration_override"))
                 except wire.Rejected as exc:
                     with local.db:
                         local.set("migration_blocked", exc.code)

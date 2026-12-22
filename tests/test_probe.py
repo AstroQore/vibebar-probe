@@ -478,7 +478,7 @@ class TransportTests(ProbeFixture):
 
         def fail_first(request: object, **_kwargs: object) -> object:
             requests.append(json.loads(request.data)["sequence"])
-            raise urllib.error.HTTPError(request.full_url, 503, "deferred", {}, None)
+            raise urllib.error.HTTPError(request.full_url, 503, "deferred", {}, io.BytesIO())
 
         client = RelayClient(self.config)
         with mock.patch.object(client.opener, "open", side_effect=fail_first):

@@ -99,7 +99,9 @@ adjust the owning home directory during deployment and verify the result with
 
 See [Device sync v2](docs/PROTOCOL-V2.md) for self-hosted Relay, migration,
 status and usage limitations. Frozen v1 enrollments retain their existing
-configuration and outbox.
+configuration and outbox. The writer verifies coverage of retained legacy
+receipts before publishing the replacement marker. Keep the original logs
+and delivery ledger available through the handoff.
 
 ## Multiple workspaces
 

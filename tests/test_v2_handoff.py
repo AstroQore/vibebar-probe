@@ -34,7 +34,7 @@ class HandoffTests(unittest.TestCase):
                 ):
                     state.connection.execute("INSERT INTO operations VALUES (?, ?, 1, ?)", (
                         key, json.dumps({"op": "usage_upsert", "tool": "codex", "occurred_at": date}), sequence))
-                state._set_metadata("last_scan_at", "2030-01-01T13:01:00Z")
+                state._set_metadata("last_scan_started_at", "2030-01-01T13:01:00Z")
         finally:
             state.close()
         plan = client.legacy_handoff(self.state)

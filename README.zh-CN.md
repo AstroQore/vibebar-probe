@@ -81,6 +81,8 @@ PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
 参见 [设备同步 v2](docs/PROTOCOL-V2.md)，包含自建 Relay、迁移、状态和用量限制。
 v1 已冻结，在已纳管机器上继续使用原配置与 outbox。
 
+发布替换标记前，探针会核验已送达的 v1 用量是否完整恢复。迁移完成前请保留原始日志和本地送达账本。
+
 ## 多工作区
 
 一台机器可以同时加入多个工作区。每个 `--profile` 都是一次独立纳管，拥有各自的

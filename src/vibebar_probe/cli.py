@@ -164,6 +164,7 @@ def _cycle(
     if not any(status in ("error", "locked") for status in result.statuses.values()):
         with state.connection:
             state._set_metadata("last_scan_at", timestamp())
+            state._set_metadata("last_scan_started_at", scanned_at)
     sequence = state.enqueue(
         config=config,
         identity=identity,
@@ -175,6 +176,8 @@ def _cycle(
     return config, {
         "sources": result.statuses,
         "facts_observed": len(result.facts),
+        "events_skipped": result.skipped_events,
+        "fields_truncated": result.truncated_fields,
         "facts_changed": changed,
         "enqueued_sequence": sequence,
         "core_epoch": config.core_epoch,
@@ -328,7 +331,7 @@ def _legacy_status(args, *, include_outbox=True):
 
 def _retry_legacy_handoff(args, local):
     plan = local.get("migration_plan")
-    if not plan or local.get("head:usage") or local.get("cutover_pending"):
+    if not plan or local.get("legacy_retired") or local.get("head:usage") or local.get("cutover_pending"):
         return
     try:
         config = load_config(args.config)
@@ -346,7 +349,11 @@ def _retry_legacy_handoff(args, local):
         if delivered.delivered:
             latest = v2.legacy_handoff(args.state, override=plan["hour"])
             with local.db:
-                local.set("migration_plan", plan | {"covered": sorted(set(plan["covered"]) | set(latest["covered"]))})
+                local.set("migration_plan", plan | {
+                    "covered": sorted(set(plan["covered"]) | set(latest["covered"])),
+                    "required": plan["required"] | latest["required"],
+                    "coverage_unknown": plan.get("coverage_unknown") or latest.get("coverage_unknown"),
+                })
     except (OSError, ValueError, KeyError, sqlite3.Error):
         # The local v2 plan remains valid even when the legacy transport,
         # credential, or database is no longer accessible.

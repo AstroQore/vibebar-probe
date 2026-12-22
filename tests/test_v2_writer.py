@@ -23,6 +23,7 @@ from vibebar_probe import cli
 from vibebar_probe.config import ProbeConfig
 from vibebar_probe.transport import RelayClient
 from vibebar_probe.state import ProbeState
+from vibebar_probe.scanner import _observation
 from vibebar_probe.v2 import client, roster, wire
 from vibebar_probe.v2.local import Local, database_path, identity_lock
 from vibebar_probe.v2.payloads import hour_records
@@ -226,7 +227,35 @@ class RelayIntegrationTests(unittest.TestCase):
                         "usage": {"input_tokens": 12, "cached_input_tokens": 2, "output_tokens": 3}}},
                 )) + "\n")
 
+                missing_path = path.with_name("second-source.jsonl")
+                missing_path.write_text("{malformed}\n")
+                missing_source = _observation("codex", missing_path, bytes(32))
+                observed = _observation("codex", path.with_name("legacy.jsonl"), bytes(32))
+                legacy = ProbeState(str(state))
+                try:
+                    legacy.register_source(observed)
+                    legacy.register_source(missing_source)
+                    with legacy.connection:
+                        legacy.connection.execute("INSERT INTO operations VALUES (?, ?, 1, 2)",
+                            ("second-sent", json.dumps({"op": "usage_upsert", "tool": "codex", "occurred_at": earlier,
+                                "source_key": missing_source.source_key, "source_generation": 1,
+                                "tokens": {"input": 4, "output": 0, "cache_read": 0, "cache_creation": 0}})))
+                        legacy.connection.execute("UPDATE operations SET operation_json = ? WHERE operation_key = 'sent'",
+                            (json.dumps({"op": "usage_upsert", "tool": "codex", "occurred_at": earlier,
+                                         "source_key": observed.source_key, "source_generation": 1,
+                                         "tokens": {"input": 10, "output": 0, "cache_read": 0,
+                                                    "cache_creation": 0}}),))
+                finally:
+                    legacy.close()
+
                 args = cli.parse_arguments(["run-once", "--state", str(state), "--config", str(config)])
+                blocked = json.loads(command("run-once"))
+                self.assertEqual(blocked["state"], "migration_waiting_for_logs")
+                self.assertEqual(blocked["migration_missing_events"], 1)
+                full.sync()
+                self.assertNotIn("replaces", json.loads(full.read("device", source)[0]))
+                self.assertIsNone(full.readers.get(("usage", owner)))
+                missing_path.write_text(json.dumps(snapshot(earlier, 4)) + "\n")
                 output = io.StringIO()
                 real_request = client.workspace_request
                 rejected = []
@@ -282,7 +311,7 @@ class RelayIntegrationTests(unittest.TestCase):
                 reports = [{"device": owner, "kind": "source", "payload": item} for item in all_usage]
                 reports.append({"device": full.id, "kind": "full", "payload": bridge})
                 totals = usage.count_events(reports, replacements={prior: previous_hour})["totals"]
-                self.assertEqual((totals["in"], totals["cr"], totals["out"]), (25, 2, 3))
+                self.assertEqual((totals["in"], totals["cr"], totals["out"]), (29, 2, 3))
                 self.assertIsNotNone(json.loads(command("status"))["last_commit_at"])
                 views = full.sync(limit=2)
                 self.assertEqual(views["usage", owner], ("current", None))

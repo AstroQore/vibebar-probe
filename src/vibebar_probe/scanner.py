@@ -198,6 +198,7 @@ class UsageScanner:
     def scan(self, observed_at: datetime | None = None) -> ScanResult:
         observed = timestamp(observed_at)
         self.skipped_events = 0
+        self.truncated_fields = 0
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
         statuses: dict[str, str] = {}
@@ -220,12 +221,18 @@ class UsageScanner:
                 statuses[tool] = "locked" if self.v2 and busy else "error"
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 statuses[tool] = "error"
-        return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events)
+        return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events, self.truncated_fields)
 
     def _registered(self, tool, path):
         source = _observation(tool, path, self.secret)
         generation = self.generation(source)
         return generation if self.v2 and isinstance(generation, tuple) else (source, generation)
+
+    def _bounded_text(self, value, limit):
+        if isinstance(value, str) and len(value) > limit:
+            self.truncated_fields += 1
+            return value[:limit]
+        return value
 
     def _valid_event_text(self, *values):
         try:
@@ -525,12 +532,12 @@ class UsageScanner:
                         "claude",
                         _date(obj.get("timestamp"), mtime),
                         observed,
-                        message.get("model") if isinstance(message.get("model"), str) else "claude-sonnet-4-5",
+                        self._bounded_text(message["model"], 128) if isinstance(message.get("model"), str) else "claude-sonnet-4-5",
                         input_tokens=input_tokens,
                         output_tokens=output_tokens,
                         cache_read_tokens=cache_read,
                         cache_creation_tokens=cache_create,
-                        service_tier=tier if isinstance(tier, str) else None,
+                        service_tier=self._bounded_text(tier, 64) if isinstance(tier, str) else None,
                         accounting="exact",
                         portable_id=self._native_id("claudeCode", message_id=message_id, request_id=request_id) if self.v2 else None,
                         session_pseudonym=self._session("claude", session_id, source) if self.v2 else None,
@@ -624,7 +631,7 @@ class UsageScanner:
                         "grok",
                         timestamp(epoch),
                         observed,
-                        model,
+                        self._bounded_text(model, 128),
                         total_only_tokens=delta,
                         accounting="total_only_estimate",
                         session_pseudonym=self._session("grok", None, source) if self.v2 else None,
@@ -660,7 +667,7 @@ class UsageScanner:
                 yield UsageFact(
                     source.source_key, generation,
                     opaque_key(self.secret, "event", source.source_key, generation, offset, model),
-                    "grok", occurred, observed, model,
+                    "grok", occurred, observed, self._bounded_text(model, 128),
                     input_tokens=prompt - read - write, output_tokens=output,
                     cache_read_tokens=read, cache_creation_tokens=write,
                     portable_id=self._native_id("grokBuild", event_id=meta.get("eventId"), model=model) if native_models else None,
@@ -735,9 +742,10 @@ class UsageScanner:
         pb_exists = any(_regular_files(root, suffix=".pb") for root in roots)
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
+        partial = False
         for path in files:
             source, generation = self._registered("antigravity", path)
-            sources.append(source)
+            complete = True
             previous_cache = 0
             uri = f"file:{quote(str(path.resolve()), safe='/')}?mode=ro"
             connection = sqlite3.connect(uri, uri=True)
@@ -747,10 +755,11 @@ class UsageScanner:
             finally:
                 connection.close()
             for row_index, blob in rows:
-                decoded = _decode_antigravity_turn(bytes(blob))
+                decoded = _decode_antigravity_turn(bytes(blob)) if isinstance(blob, bytes) else None
                 if decoded is None:
                     if self.v2:
-                        raise ValueError("invalid AntiGravity turn")
+                        self.skipped_events += 1
+                        complete = False
                     continue
                 cache_read = (
                     decoded["cache"]
@@ -769,7 +778,7 @@ class UsageScanner:
                         "antigravity",
                         timestamp(decoded["epoch"]),
                         observed,
-                        decoded["model"] or "antigravity-default",
+                        self._bounded_text(decoded["model"] or "antigravity-default", 128),
                         input_tokens=decoded["input"],
                         output_tokens=decoded["output"],
                         cache_read_tokens=cache_read,
@@ -780,7 +789,9 @@ class UsageScanner:
                         session_pseudonym=self._session("antigravity", None, source) if self.v2 else None,
                     )
                 )
-        status = "ok" if files else ("unsupported" if pb_exists else "absent")
+            sources.append(replace(source, complete=complete))
+            partial |= not complete
+        status = "error" if partial else "ok" if files else ("unsupported" if pb_exists else "absent")
         return facts, sources, status
 
 

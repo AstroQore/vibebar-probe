@@ -102,6 +102,7 @@ class SourceObservation:
     source_key: str
     file_identity: str
     size: int
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -110,3 +111,4 @@ class ScanResult:
     sources: tuple[SourceObservation, ...]
     statuses: dict[str, str]
     skipped_events: int = 0
+    truncated_fields: int = 0

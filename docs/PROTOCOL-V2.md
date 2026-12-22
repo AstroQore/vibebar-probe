@@ -29,11 +29,19 @@ Upgrade the binary and join using the same service profile and state path.
 The probe reads delivery progress from the local v1 database. It fixes a UTC
 handoff hour before scanning v2 usage. The earliest event without a v1
 delivery receipt determines the hour. When every event has a receipt, the last
-completed v1 scan determines it. Older builds recorded a batch timestamp in
-place of a scan checkpoint; the probe uses that checkpoint when available.
+successfully completed v1 scan's **start time** determines it. This
+revisits any file read before a UTC hour boundary. Older builds recorded
+only a completion or batch timestamp. The probe conservatively revisits the
+retained event interval and the hour preceding that checkpoint.
 
-The probe rescans the observed logs from the handoff hour. Keep those logs
-available until the migration finishes. It first publishes the hours already
+The probe rescans the observed logs from the handoff hour. Before publishing
+the replacement marker, it verifies that outgoing records cover the retained
+v1 receipts by source file identity, event time, token components, and
+multiplicity. For Grok total-only receipts, the structured v2 rows from the
+same source and second must account for the same total. A readable sibling
+in the same hour does not establish coverage for a missing or unreadable log.
+Keep the source logs and local v1 delivery ledger available until migration
+finishes. It first publishes the hours already
 bridged in v1, then announces `replaces` with the fixed hour, then publishes
 the remaining backlog. The v1 Relay may be disabled throughout. The handoff reads the local delivery
 ledger. While first v2 usage is pending, the service can retry one existing
@@ -47,12 +55,15 @@ If the delivery history is unreadable, choose a UTC hour explicitly with
 `sudo vibebar-probe migrate --from-hour 2030-01-01T12:00:00Z` on the same
 profile. The chosen hour controls which older legacy totals readers retain.
 Choosing the current hour leaves earlier unavailable events unrecovered.
+Selecting an hour sets the replay boundary. The replacement marker still
+requires coverage evidence for the affected legacy interval.
 
 | Migration state | Meaning and action |
 | --- | --- |
 | `migration_pending` | An explicit handoff hour has been saved. Run the service or use `run-once`. |
 | `migration_needs_hour` | Delivery history is missing or unreadable. Restore the v1 state or choose an explicit hour with `migrate --from-hour`. |
-| `migration_waiting_for_logs` | Logs for previously delivered usage are missing or unreadable. Restore the relevant source logs and check `sources`. |
+| `migration_waiting_for_logs` | Some legacy usage could not be matched or its delivery evidence is unreadable. Check `migration_missing_events` and `sources`; restore the source logs or the receipt ledger. The old bridge remains active. |
+| `migration_marker_unverified` | A provisional build left a prepared marker without a verified coverage checkpoint. The probe holds that marker. |
 | `migration_waiting_for_usage` | The probe has scanned the eligible window and awaits publishable usage. Check the observed home and source statuses. |
 | `migration_heartbeat_storage_pressure` | The Relay refused space for the initial unmarked device record. Free workspace or source capacity, or increase its limit. |
 | `migration_marker_storage_pressure` | The Relay rejected the marker. The probe withdraws overlapping provisional usage, retains its local facts and retries the handoff. Free storage or increase the applicable Relay limit. |
@@ -66,6 +77,12 @@ separate collections, so a connected reader can briefly observe both the new
 usage and the old bridge before the marker is accepted. If the Relay explicitly
 rejects the marker with 507, the probe publishes deletions for the overlapping
 usage to restore the bridge-only view before trying the handoff again.
+
+Excessively long model and service-tier labels are truncated to 128 and 64
+characters respectively, with `fields_truncated` reporting affected fields.
+Undecodable AntiGravity rows increment `events_skipped` while valid rows
+remain available. A partial replacement does not remove the prior file
+generation.
 
 ## State and retries
 
