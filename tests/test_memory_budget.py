@@ -115,9 +115,22 @@ def measure(home, state_dir, mode):
                     state.ingest(read(), "", plan=plan, sources=report.sources)
             del report
         counts.append(count)
-        peaks.append(round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss /
-                           (1024**2 if sys.platform == "darwin" else 1024), 1))
+        peaks.append(_peak_mib())
     return {"facts": counts, "peak_mib": peaks, "cache_bytes": cache.bytes, "sqlite_reads": reads}
+
+
+def _peak_mib():
+    # On Linux ru_maxrss survives exec, so a child started by a large test
+    # runner reports the runner's peak. VmHWM belongs to this process image.
+    try:
+        with open("/proc/self/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("VmHWM:"):
+                    return round(int(line.split()[1]) / 1024, 1)
+    except OSError:
+        pass
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss /
+                 (1024**2 if sys.platform == "darwin" else 1024), 1)
 
 
 class MemoryBudgetTests(unittest.TestCase):
