@@ -209,7 +209,7 @@ class Regressions(unittest.TestCase):
                 nonlocal now
                 now += timeout
                 if now < 2110:
-                    raise TimeoutError()
+                    raise client.ScanTimeout()
                 return result, None
 
             def heartbeat(_sources, when):
@@ -231,7 +231,7 @@ class Regressions(unittest.TestCase):
     def test_sqlite_and_configuration_have_distinct_states(self):
         import sqlite3
         locked = sqlite3.OperationalError("database is locked")
-        locked.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        locked.sqlite_errorcode = 5
         self.assertEqual(client.sqlite_status(locked), "state_busy")
         self.config.write_text("{")
         with self.assertRaisesRegex(wire.Rejected, "configuration_error"):

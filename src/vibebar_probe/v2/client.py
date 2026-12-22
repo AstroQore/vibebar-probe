@@ -375,7 +375,8 @@ def read_status(state):
 
 def sqlite_status(exc):
     code = getattr(exc, "sqlite_errorcode", 0) or 0
-    if (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(exc) in (
+    # 5 and 6 are SQLITE_BUSY and SQLITE_LOCKED; sqlite3 names them only from Python 3.11.
+    if (code & 255) in (5, 6) or str(exc) in (
         "database is locked", "database table is locked"
     ):
         return "state_busy"

@@ -214,7 +214,8 @@ class UsageScanner:
                 statuses[tool] = status
             except sqlite3.OperationalError as error:
                 code = getattr(error, "sqlite_errorcode", 0) or 0
-                busy = (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or str(error) in (
+                # 5 and 6 are SQLITE_BUSY and SQLITE_LOCKED; sqlite3 names them only from Python 3.11.
+                busy = (code & 255) in (5, 6) or str(error) in (
                     "database is locked", "database table is locked")
                 statuses[tool] = "locked" if self.v2 and busy else "error"
             except (OSError, sqlite3.Error, ValueError, TypeError):
