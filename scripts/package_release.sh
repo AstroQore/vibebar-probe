@@ -34,7 +34,7 @@ install -m 0644 "$root/deploy/systemd/vibebar-probe.service" "$bundle/systemd/"
 install -m 0644 "$root/deploy/systemd/vibebar-probe@.service" "$bundle/systemd/"
 printf '%s\n' "$version" > "$bundle/VERSION"
 git -C "$root" rev-parse HEAD > "$bundle/SOURCE_REVISION"
-printf 'ingest-v1\n' > "$bundle/PROTOCOL_RANGE"
+printf 'ingest-v1\nsync-v2\n' > "$bundle/PROTOCOL_RANGE"
 (
   cd "$bundle"
   sha256sum \

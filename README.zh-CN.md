@@ -4,9 +4,8 @@
 它是普通守护进程，不是 AI agent：在产生 CLI 日志的机器上解析 token 元数据，
 只向 Vibe Bar 主机回报经过规范化、去内容化并加密的用量事实。
 
-> 当前状态：Linux x86-64 服务已通过官方 Relay 与 macOS Core 端到端运行。
-> `0.2.x` 开始提供单文件可执行程序以及带校验、回滚的安装/更新工具；源码安装
-> 仅用于开发。
+> 从 `0.3.0` 起，新探针通过设备同步 v2 以 writer 身份加入工作区。
+> 已纳管的 v1 探针可以继续运行，直到迁移。
 
 ## 产品边界
 
@@ -23,11 +22,11 @@
 文件，先校验再解压安装：
 
 ```sh
-gh release download v0.2.1 --repo AstroQore/vibebar-probe \
-  --pattern 'vibebar-probe-0.2.1-linux-x86_64.tar.gz*'
-sha256sum -c vibebar-probe-0.2.1-linux-x86_64.tar.gz.sha256
-tar -xzf vibebar-probe-0.2.1-linux-x86_64.tar.gz
-cd vibebar-probe-0.2.1-linux-x86_64
+gh release download v0.3.0 --repo AstroQore/vibebar-probe \
+  --pattern 'vibebar-probe-0.3.0-linux-x86_64.tar.gz*'
+sha256sum -c vibebar-probe-0.3.0-linux-x86_64.tar.gz.sha256
+tar -xzf vibebar-probe-0.3.0-linux-x86_64.tar.gz
+cd vibebar-probe-0.3.0-linux-x86_64
 sudo ./install.sh                  # 默认观察 /root
 # 或：sudo ./install.sh --observe-user example
 ```
@@ -36,14 +35,13 @@ sudo ./install.sh                  # 默认观察 /root
 `/opt/vibebar-probe/releases/`，`current` 软链原子切换；配置与状态始终独立存放
 在 `/etc/vibebar-probe` 和 `/var/lib/vibebar-probe`。
 
-在 Vibe Bar 控制台创建一次性 Probe 码后执行纳管。CLI 会安全提示输入码，不会把
-它写入 shell 历史：
+在已加入 v2 的 Mac 上创建配对码。在探针机器上运行下面的命令，将码粘贴到
+私密提示中，核对双方的六位校验数后在 Mac 上批准 writer：
 
 ```sh
-sudo /opt/vibebar-probe/current/vibebar-probe enroll \
-  --control-url https://vibebar.aqor.io \
-  --home-directory /root \
-  --alias "My server"
+sudo /opt/vibebar-probe/current/vibebar-probe join --name "Build server"
+# 若安装时指定 --observe-user example，且其 home 为 /home/example：
+# sudo /opt/vibebar-probe/current/vibebar-probe join --name "Build server" --home-directory /home/example
 sudo systemctl enable --now vibebar-probe.service
 sudo systemctl status --no-pager vibebar-probe.service
 sudo /opt/vibebar-probe/current/vibebar-probe status
@@ -62,10 +60,18 @@ sudo /usr/local/sbin/vibebar-probe-update \
 `/var/lib/vibebar-probe`、原子切换 `current`，并确认服务保持运行；失败时自动切回
 上个版本。纳管凭据和持久化 outbox 不会被更新流程修改。
 
-旧的 `0.1.x` 源码/virtualenv 安装还没有内置更新器。首次升级请运行一次 `0.2.1`
+旧的 `0.1.x` 源码/virtualenv 安装还没有内置更新器。首次升级请运行一次 `0.3.0`
 安装器，把它迁移到不可变二进制目录；原有纳管配置、身份、状态和待发 outbox 都会
 保留。迁移只会删除可识别的旧 Python `ExecStart`/`PYTHONPATH` 覆盖，并保留其他
 systemd 设置；遇到不完整或未知覆盖时会拒绝迁移并回滚，交由管理员检查。
+
+### v1 原地升级行为
+
+升级后，仍在运行 v1 的探针可能补报此前整个扫描失败时遗漏的用量。超长模型名和
+服务档位会截断到 128 和 64 字符；AntiGravity 跳过非二进制行，并保留可读数据库的
+用量。不完整的替换数据库不会推进来源代数。部分扫描使用兼容的 `error` 状态，
+受影响文件数见 `incomplete_sources`。新增或更正的用量走新批次序号，已有 outbox
+密文保持原样。
 
 ## 本地测试
 
@@ -75,61 +81,42 @@ python3 -m venv .venv
 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
 ```
 
-守护进程不开放入站端口。`vibebar-probe init-identity` 创建 mode-0600 的
-P-256 身份；`run-once` 执行一次扫描/上传，`run` 持续重试持久化 outbox。
+守护进程不开放入站端口。`run-once` 执行一次扫描和上传，`run` 还会发布
+设备心跳并重试待发提交。
 
-## 纳管
+## 加入与迁移
 
-工作区管理员在 Vibe Bar 控制台签发一次性纳管码，然后在被采集机器上执行：
+参见 [设备同步 v2](docs/PROTOCOL-V2.md)，包含自建 Relay、迁移、状态和用量限制。
+v1 已冻结，在已纳管机器上继续使用原配置与 outbox。
 
-```sh
-vibebar-probe enroll \
-  --control-url https://control.example.invalid \
-  --alias "Example build server"
-```
+探针会预告未来的 UTC 整点，并在宽限期内继续发送 v1 用量，以补齐晚写入的记录。v1 已不可用时，可用 `migrate --from-hour` 指定整点；若选择过去的小时，命令会先检查本地日志。
 
-省略 `--code` 时，`enroll` 会安全提示输入；随后在身份文件缺失时先创建身份，
-用纳管码换取设备凭据，再写出
-`credential.json` 和配置文件（两者都是 mode 0600，与 `--config` 指定的路径
-同目录）。未加 `--force` 时拒绝覆盖已有文件；打印的 JSON 摘要既不含
-relay bearer token，也不含 control token。`--control-url` 必须是 HTTPS；仅当
-`http://` 指向回环主机（`127.0.0.0/8`、`::1` 或 `localhost`）时才允许用于本地
-测试；工作区必须已有活跃 Core 才能纳管探针。
+v1 和 v2 都读取 AntiGravity 相对时间和逐请求缓存量。v1 会用新批次补传恢复的用量，并用同一事件键更正旧值。Grok 的上下文总量不会进入 v2；Grok、Claude 和 Codex 的 v1 解析规则保持原样。部分文件未读成功时可查看 `incomplete_sources`。
 
-## 自动跟随 Core 轮换
+### 升级服务内存上限
 
-探针只面向一个收件人加密：工作区当前活跃的 Core。吊销该 Core 并纳管新 Core
-会同时改变收件公钥、epoch 和 key id。仍持有旧值的探针会继续产出新 Core 视为
-"已被取代"而跳过的批次——在逐台手工改写 `config.json` 之前，工作区一直没有
-数据。
+新版默认和具名实例单元均设置 `MemoryMax=512M`。随包更新器会覆盖两个主单元、
+重新加载 systemd 并重启活跃实例。主单元的本地编辑仅保留在
+`/opt/vibebar-probe/backups/units-*` 中，回滚会恢复旧单元。请把本地设置放在
+`*.service.d/` 的 drop-in 中；升级保留这些文件，但会迁移已识别的旧 runtime
+设置。drop-in 中的 `MemoryMax=256M` 仍会覆盖 512M，父 slice 的限制也继续生效。
 
-因此纳管时还会把 **control token** 写入 `credential.json`，把 `control_url`
-写入 `config.json`。两者齐备时，探针最多每 `core_key_refresh_seconds`
-（默认 300 秒）向 Control API 查询一次当前 Core 密钥，因此一次轮换大约 5 分钟
-内被感知。返回值与本地不同时，探针原子改写 `config.json`、保持 mode 0600，
-并从该轮次起改用新密钥加密。`enroll` 摘要里的 `"auto_follow"` 表明这对配置
-是否已下发。
+### 来源排障
 
-这个答案只来自经 TLS、携带设备自身 token 的 Control API，绝不来自 relay。
-relay 被刻意设计成零知识存储；如果它能下发"新的 core public key"，一个被攻陷
-的 relay 就能把后续全部密文改投到自己掌握的密钥上。
+AntiGravity 可从只读挂载读取已关闭的 WAL 数据库，来源目录不会生成 SQLite
+旁文件。发现非空 WAL 时，探针在状态目录内创建私有副本，读完清理。库无法读取
+或复制期间发生变化时，查看 `incomplete_sources`，上一轮用量会保留。
 
-自动跟随永远不会让探针停摆。轮询失败、Control API 不可达、工作区暂时没有 Core
-（`409 no_active_core`）、设备已被吊销（`403 device_revoked`，随后退避 1 小时）
-——这些都保持当前配置不变，本轮次照常继续。
+Grok、Codex 和 Claude 的超长行会先检查用量标记。没有用量标记的行跳过并计入
+`oversized_non_usage`，来源仍可完整。可能承载用量的行按 16 MiB 上限解析；
+候选行超限、文件无法读取或行尾尚未写完时标为不完整。单条损坏的完整行计入
+`events_skipped`，后续行继续读取。v1 对不超过 8 MiB 的行沿用完整 JSON 解析，
+以保留旧版计数结果。较大的 v1 行及 v2 大行使用有界字段提取；Grok 辅助时间线、
+模型元数据的读取上限为 1 MiB。
 
-已经排在 outbox 里的批次是用旧 Core 密钥封装的，它们原样保留：relay 只接受
-恰好等于 `last_sequence + 1` 的生产者序号，丢弃或重新编号待发批次会永久卡死
-整条流。这些批次照常上传、由新 Core 跳过；而它们背后规范化后的事实会被重新
-入队、用新密钥重发——这同时把新 Core 本来无法解密的历史数据也补齐了。
-
-这两个字段都是可选的。在该能力上线之前纳管的探针行为完全不变，只是不会自动
-跟随轮换，直到运维补上控制面签发的 token 并重启服务。
-
-随仓库提供的 systemd 单元为此加了 `ReadWritePaths=/etc/vibebar-probe`。
-`ProtectSystem=strict` 会把 `/etc` 挂成只读，`ConfigurationDirectory=` 并不能
-解除该限制；缺少这条例外时改写会失败，探针仍旧使用被吊销的密钥——虽有日志，
-但数据依然是空的。若自行修改单元文件，请保留该路径可写。
+`quarantined_rows` 按来源显示隔离行数。同一文件身份、字节偏移和行长连续三次
+处理中断后才隔离该行，正常停止不计。调查原因后，请先停探针，再删除该 profile 的
+`probe.sqlite3.scan-guard` 来重试这些行。
 
 ## 多工作区
 
@@ -138,9 +125,7 @@ relay 被刻意设计成零知识存储；如果它能下发"新的 core public 
 互不相同。
 
 ```sh
-vibebar-probe enroll --profile team2 \
-  --code VB-XXXXX-XXXXX \
-  --control-url https://control.example.invalid
+sudo /opt/vibebar-probe/current/vibebar-probe join --profile team2 --name "Build server"
 sudo systemctl enable --now vibebar-probe@team2
 ```
 
@@ -160,7 +145,8 @@ profile 推导。
 ## 设计文档
 
 - [架构](docs/ARCHITECTURE.md)
-- [v1 协议草案](docs/PROTOCOL-V1.md)
+- [设备同步 v2](docs/PROTOCOL-V2.md)
+- [已冻结的 v1 协议](docs/PROTOCOL-V1.md)
 - [安全与隐私](docs/SECURITY.md)
 - [独立仓库决策](docs/ADR-0001-SEPARATE-REPOSITORY.md)
 

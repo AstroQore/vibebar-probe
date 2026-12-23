@@ -48,3 +48,9 @@ printf '%s\n' '[Service]' 'Environment=EXAMPLE=1' > "$custom_dropin"
 cp "$custom_dropin" "$custom_dropin.before"
 "$migrator" "$custom_dropin" "/usr/bin/python3 -m vibebar_probe.cli run"
 cmp "$custom_dropin.before" "$custom_dropin"
+
+warn_function="$(sed -n '/^warn_legacy_rollback() {/,/^}/p' "$root/scripts/update.sh")"
+legacy_warning="$(bash -c "$warn_function"$'\n''warn_legacy_rollback "$1"' _ 0.2.1 2>&1)"
+[[ "$legacy_warning" == *"After v2 cutover"* ]]
+current_warning="$(bash -c "$warn_function"$'\n''warn_legacy_rollback "$1"' _ 0.3.0 2>&1)"
+[[ -z "$current_warning" ]]

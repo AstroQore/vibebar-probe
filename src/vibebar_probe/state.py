@@ -28,8 +28,9 @@ class OutboxBatch:
 
 
 class ProbeState:
-    def __init__(self, path: str) -> None:
-        target = Path(path)
+    def __init__(self, path: str, *, accept_antigravity_partial_replacements: bool = False) -> None:
+        target = self.path = Path(path)
+        self.accept_antigravity_partial_replacements = accept_antigravity_partial_replacements
         old_umask = os.umask(0o077)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -78,6 +79,14 @@ class ProbeState:
                 next_attempt_at INTEGER NOT NULL,
                 last_error TEXT
             );
+            CREATE TABLE IF NOT EXISTS outbox_source_snapshots (
+                sequence INTEGER NOT NULL REFERENCES outbox(sequence) ON DELETE CASCADE,
+                source_key TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                file_identity TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                PRIMARY KEY(sequence, source_key, generation)
+            );
             CREATE INDEX IF NOT EXISTS outbox_delivery_idx
                 ON outbox(delivered_at, next_attempt_at, sequence);
             """
@@ -87,7 +96,7 @@ class ProbeState:
         )
         self.connection.commit()
 
-    def register_source(self, source: SourceObservation, observed_at: int | None = None) -> int:
+    def register_source(self, source: SourceObservation, observed_at: int | None = None) -> int | None:
         now = int(time.time()) if observed_at is None else observed_at
         row = self.connection.execute(
             "SELECT generation, file_identity, size FROM sources WHERE source_key = ?",
@@ -110,6 +119,16 @@ class ProbeState:
             )
         else:
             replaced = row["file_identity"] != source.file_identity or source.size < row["size"]
+            accepted_partial = (not source.complete and replaced and source.tool == "antigravity"
+                                and self.accept_antigravity_partial_replacements
+                                and self.connection.execute(
+                                    "SELECT 1 FROM operations WHERE queued_sequence IS NULL AND instr(operation_json, ?) > 0 LIMIT 1",
+                                    ('"source_key":"' + source.source_key + '"',),
+                                ).fetchone() is None)
+            if not source.complete and not accepted_partial:
+                # Keep the last verified generation and size until a full
+                # read proves a replacement. Never enqueue a speculative reset.
+                return None if replaced else int(row["generation"])
             generation = int(row["generation"]) + (1 if replaced else 0)
             self.connection.execute(
                 """UPDATE sources
@@ -134,7 +153,7 @@ class ProbeState:
                     "parser_version": 1,
                 }
                 self._upsert_operation(
-                    f"source-reset:{source.source_key}:{generation}", operation, now
+                    f"{'partial-source-reset' if accepted_partial else 'source-reset'}:{source.source_key}:{generation}", operation, now
                 )
         self.connection.commit()
         return generation
@@ -196,9 +215,15 @@ class ProbeState:
     ) -> int | None:
         current = int(time.time()) if now is None else now
         with self.connection:
-            rows = self.connection.execute(
-                """SELECT operation_key, operation_json FROM operations
-                   WHERE queued_sequence IS NULL ORDER BY observed_at, operation_key LIMIT 5000"""
+            resets = self.connection.execute(
+                """SELECT operation_key, operation_json, length(CAST(operation_json AS BLOB)) AS byte_count
+                   FROM operations WHERE queued_sequence IS NULL AND operation_key GLOB 'partial-source-reset:*'
+                   ORDER BY observed_at, operation_key LIMIT 5000"""
+            ).fetchall()
+            rows = resets + self.connection.execute(
+                """SELECT operation_key, operation_json, length(CAST(operation_json AS BLOB)) AS byte_count
+                   FROM operations WHERE queued_sequence IS NULL AND operation_key NOT GLOB 'partial-source-reset:*'
+                   ORDER BY observed_at, operation_key LIMIT ?""", (5000 - len(resets),)
             ).fetchall()
             last_status = int(self._metadata("last_status_batch_at", "0"))
             if not rows and not force_heartbeat and current - last_status < 300:
@@ -210,6 +235,15 @@ class ProbeState:
                 ).fetchone()[0]
             )
             selected_rows = rows
+            # AES-GCM preserves the plaintext length before its tag, and the
+            # ciphertext is base64. Skip candidates whose facts alone cannot
+            # fit. Keep the final envelope check and the same prefix-halving
+            # rule for payload metadata and wire overhead.
+            while len(selected_rows) > 1:
+                operation_bytes = sum(row["byte_count"] for row in selected_rows)
+                if 4 * ((operation_bytes + 2) // 3) <= MAX_ENVELOPE_BYTES:
+                    break
+                selected_rows = selected_rows[: len(selected_rows) // 2]
             while True:
                 payload = {
                     "schema": 1,
@@ -263,6 +297,12 @@ class ProbeState:
                     "UPDATE operations SET queued_sequence = ? WHERE operation_key = ?",
                     [(sequence, row["operation_key"]) for row in selected_rows],
                 )
+            used_sources = {(op["source_key"], op["source_generation"]) for op in payload["operations"]}
+            self.connection.executemany("""
+                INSERT OR IGNORE INTO outbox_source_snapshots
+                SELECT ?, source_key, generation, file_identity, size FROM sources
+                WHERE source_key = ? AND generation = ?
+            """, ((sequence, key, generation) for key, generation in used_sources))
             self._set_metadata("next_sequence", str(sequence + 1))
             self._set_metadata("last_status_batch_at", str(current))
             return sequence
@@ -293,7 +333,7 @@ class ProbeState:
                 "UPDATE operations SET queued_sequence = NULL WHERE queued_sequence IS NOT NULL"
             ).rowcount
 
-    def ready_outbox(self, now: int | None = None, limit: int = 25) -> list[OutboxBatch]:
+    def ready_outbox(self, now: int | None = None, limit: int = 25, *, force_retry: bool = False) -> list[OutboxBatch]:
         current = int(time.time()) if now is None else now
         rows = self.connection.execute(
             """SELECT sequence, envelope_json, attempts, next_attempt_at FROM outbox
@@ -303,7 +343,7 @@ class ProbeState:
         ).fetchall()
         ready: list[OutboxBatch] = []
         for row in rows:
-            if int(row["next_attempt_at"]) > current:
+            if not force_retry and int(row["next_attempt_at"]) > current:
                 break
             ready.append(
                 OutboxBatch(

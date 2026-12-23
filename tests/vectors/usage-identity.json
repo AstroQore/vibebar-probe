@@ -1,0 +1,132 @@
+{
+  "version": 2,
+  "active": {
+    "codex": {
+      "kind": "response",
+      "fields": [
+        "response_id"
+      ],
+      "native_paths": [
+        "payload.response_id"
+      ],
+      "swift": "Taken from token_usage_record only. The older token_count rows carry no request id and stay without an identity."
+    },
+    "chatgptWork": {
+      "kind": "response",
+      "fields": [
+        "response_id"
+      ],
+      "native_paths": [
+        "payload.response_id"
+      ],
+      "swift": "The Codex log format under another originator; same rule as codex."
+    },
+    "claudeCode": {
+      "kind": "message-request",
+      "fields": [
+        "message_id",
+        "request_id"
+      ],
+      "native_paths": [
+        "message.id",
+        "requestId"
+      ],
+      "swift": "CostUsageScanner preserves both as messageId and requestId. UsageEventLedger.claudeDedupeKey uses both, with no session component."
+    },
+    "claudeCowork": {
+      "kind": "message-request",
+      "fields": [
+        "message_id",
+        "request_id"
+      ],
+      "native_paths": [
+        "message.id",
+        "requestId"
+      ],
+      "swift": "The Claude Code log format; same rule as claudeCode."
+    },
+    "devin": {
+      "kind": "session-request",
+      "fields": [
+        "session_id",
+        "request_id"
+      ],
+      "native_paths": [
+        "session id column",
+        "metadata.request_id"
+      ],
+      "swift": "The node-<id> fallback the scanner keys local rows by is never an identity."
+    },
+    "grokBuild": {
+      "kind": "event-model",
+      "fields": [
+        "event_id",
+        "model"
+      ],
+      "native_paths": [
+        "params._meta.eventId",
+        "params.update.usage.modelUsage keys"
+      ],
+      "swift": "CostUsageScanner preserves eventId as messageId and the per-model name as model. The local ledger adds sourceKey to its own key. Preserve whether model came from the native record or a verified native model timeline; synthetic model fallbacks cannot supply an identity."
+    },
+    "museCode": {
+      "kind": "stream-record",
+      "fields": [
+        "session_id",
+        "record_id"
+      ],
+      "native_paths": [
+        "stream.id where stream.kind is session",
+        "id"
+      ],
+      "swift": "The session id comes from the record, not from the folder it was found in."
+    },
+    "openCode": {
+      "kind": "session-reply",
+      "fields": [
+        "session_id",
+        "reply_id"
+      ],
+      "native_paths": [
+        "the store's own session id",
+        "the store's own reply id"
+      ],
+      "swift": "Session totals and indexed fallbacks have no identity."
+    },
+    "workBuddy": {
+      "kind": "session-reply",
+      "fields": [
+        "session_id",
+        "reply_id"
+      ],
+      "native_paths": [
+        "the store's own session id",
+        "the store's own reply id"
+      ],
+      "swift": "The session comes from the raw store's own reply row; a reply without one, a session total or an indexed fallback has no identity."
+    },
+    "codeBuddy": {
+      "kind": "session-reply",
+      "fields": [
+        "session_id",
+        "reply_id"
+      ],
+      "native_paths": [
+        "the store's own session id",
+        "the store's own reply id"
+      ],
+      "swift": "Session totals and indexed fallbacks have no identity."
+    }
+  },
+  "pending": {
+    "geminiCLI": "Preserve chat message id and native session id separately from telemetry prompt_id/gen_ai.prompt_id; prove response uniqueness and cross-source equivalence.",
+    "antigravity": "Carry native cascade id and DB turn.requestId or RPC turn.responseId with provenance; establish equivalence before merging the two sources.",
+    "museAgent": "Identify a native billable request in the agent store and preserve its portable ID and provenance before adding per-device identity.",
+    "mistralVibe": "Carry a native request ID or native session ID plus a stable usage ordinal; the current aggregate row uses sessionID as messageId.",
+    "deepSeekHarness": "Preserve native record.requestID separately from messageId fallbacks and distinguish requests from session totals."
+  },
+  "excluded_account_wide": [
+    "cursor",
+    "grokBot"
+  ]
+}

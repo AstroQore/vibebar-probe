@@ -88,14 +88,10 @@ cat <<EOF
 
 Installation complete. No inbound port was opened.
 
-1. In the Vibe Bar control center, create a one-time Probe code.
-2. Enroll this machine. The command prompts for the one-time code without
-   putting it in shell history:
+1. Create a v2 pairing code on a full Vibe Bar device.
+2. Join and compare the six-digit check on both devices, then approve the writer:
 
-   /opt/vibebar-probe/current/vibebar-probe enroll \\
-     --control-url https://vibebar.aqor.io \\
-     --home-directory $observe_home \\
-     --alias "$(hostname)"
+   /opt/vibebar-probe/current/vibebar-probe join --home-directory $observe_home
 
 3. Start and verify:
 

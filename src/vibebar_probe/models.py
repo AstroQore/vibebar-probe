@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -9,7 +9,7 @@ TOOLS = {"codex", "claude", "antigravity", "grok"}
 ACCOUNTING = {"exact", "cumulative_delta", "inferred", "total_only_estimate"}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class UsageFact:
     source_key: str
     source_generation: int
@@ -29,6 +29,10 @@ class UsageFact:
     service_tier: str | None = None
     accounting: str = "exact"
     parser_version: int = 1
+    portable_id: str | None = None
+    session_pseudonym: str | None = None
+    cache_creation_1h_tokens: int = 0
+    request_status: str | None = None
 
     def __post_init__(self) -> None:
         token_counts = (
@@ -91,13 +95,15 @@ class UsageFact:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SourceObservation:
     tool: str
     path: str
     source_key: str
     file_identity: str
     size: int
+    complete: bool = True
+    duplicate_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -105,3 +111,10 @@ class ScanResult:
     facts: tuple[UsageFact, ...]
     sources: tuple[SourceObservation, ...]
     statuses: dict[str, str]
+    skipped_events: int = 0
+    truncated_fields: int = 0
+    inherited_events: int = 0
+    incomplete_sources: dict[str, int] = field(default_factory=dict)
+    omitted_total_only: int = 0
+    oversized_non_usage: int = 0
+    quarantined_rows: dict[str, int] = field(default_factory=dict)

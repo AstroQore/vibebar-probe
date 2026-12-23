@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import ssl
 import urllib.error
@@ -33,13 +34,18 @@ class RelayClient:
             _NoRedirect(),
         )
 
-    def upload_ready(self, state: ProbeState) -> UploadResult:
+    def upload_ready(self, state: ProbeState, *, limit: int = 25, force_retry: bool = False) -> UploadResult:
         delivered = deferred = permanent = 0
         endpoint = (
             f"{self.config.relay_url}/v1/workspaces/"
             f"{self.config.workspace_id}/streams/ingest/batches"
         )
-        for batch in state.ready_outbox():
+        # Hold one sealed envelope at a time even during a large recovery.
+        for _ in range(limit):
+            ready = state.ready_outbox(limit=1, force_retry=force_retry)
+            if not ready:
+                break
+            batch = ready[0]
             request = urllib.request.Request(
                 endpoint,
                 data=canonical_json(batch.envelope),
@@ -59,7 +65,8 @@ class RelayClient:
                 state.mark_delivered(batch.sequence)
                 delivered += 1
             except urllib.error.HTTPError as error:
-                if error.code in (401, 403, 409):
+                error.close()
+                if error.code in (401, 403, 409, 410):
                     state.mark_retry(batch.sequence, f"http_{error.code}")
                     permanent += 1
                 else:
@@ -68,7 +75,7 @@ class RelayClient:
                 # A producer stream is strictly ordered. Never let a later
                 # sequence overtake the oldest unaccepted batch.
                 break
-            except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+            except (OSError, http.client.HTTPException, ValueError):
                 state.mark_retry(batch.sequence, "transport_error")
                 deferred += 1
                 break

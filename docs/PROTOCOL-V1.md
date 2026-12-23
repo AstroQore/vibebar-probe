@@ -1,5 +1,8 @@
 # VibeBar Sync protocol v1 draft
 
+> Frozen. Limited compatibility for existing enrollments.
+
+
 This document defines the cross-platform semantic contract for Probe, Core,
 relay, iOS, and Web implementations. Cryptographic framing must use reviewed
 libraries and shared golden vectors.
@@ -234,3 +237,16 @@ Implementations share golden fixtures for deterministic JSON, P-256 recipient
 agreement, HKDF-SHA256 context binding, AES-256-GCM, P-256 ECDSA signature,
 wrong-workspace rejection, wrong-role rejection, per-consumer cursors, replay,
 expiry, key rotation, and payload privacy allowlists.
+
+
+## Following Core key rotation
+
+Enrolled probes with both a control token and a Control API origin poll that
+API over TLS. The default `core_key_refresh_seconds` is 300. The credential
+file stores the control token with mode 0600. A successful rotation
+atomically rewrites the probe configuration and requeues retained facts for
+the new Core while preserving existing outbox sequence numbers and bytes.
+Without both settings, an existing probe continues using its configured key.
+
+The systemd units keep `/etc/vibebar-probe` writable so this atomic rewrite
+works with `ProtectSystem=strict`. This exception also covers named profiles.
