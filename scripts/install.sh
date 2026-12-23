@@ -73,7 +73,8 @@ for unit in vibebar-probe.service vibebar-probe@.service; do
       .gemini/antigravity/conversations \
       .gemini/antigravity-cli/conversations \
       .gemini/antigravity-ide/conversations \
-      .grok/sessions; do
+      .grok/sessions \
+      .grok/agent-host/sessions; do
       printf 'BindReadOnlyPaths=-%s/%s\n' "$observe_home" "$relative"
     done
   } > "$temporary"

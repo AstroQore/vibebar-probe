@@ -42,6 +42,7 @@ JSON_HEX = re.compile(rb"[0-9a-fA-F]{4}")
 JSON_SPACE = re.compile(rb"[ \t\r\n]*")
 JSON_ATOM = re.compile(rb'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|NaN|Infinity|-Infinity')
 GROK_METADATA_BYTES = 1024 * 1024
+MAX_GROK_HOST_USAGE_BYTES = 16 * 1024 * 1024
 
 
 def _fields_used(names, **nested):
@@ -465,7 +466,8 @@ class _ClaudeCandidate:
 
 SOURCE_ROOTS = (
     ".codex/sessions", ".codex/archived_sessions", ".claude/projects", ".config/claude/projects",
-    ".grok/sessions", ".gemini/antigravity/conversations", ".gemini/antigravity-cli/conversations",
+    ".grok/sessions", ".grok/agent-host/sessions",
+    ".gemini/antigravity/conversations", ".gemini/antigravity-cli/conversations",
     ".gemini/antigravity-ide/conversations",
 )
 
@@ -1213,21 +1215,204 @@ class UsageScanner:
             return not candidate.subagent
         return candidate.source_key < existing.source_key
 
+    def _grok_host_usage_files(self) -> list[Path]:
+        root = self.home / ".grok/agent-host/sessions"
+        try:
+            if not root.is_dir():
+                return []
+            resolved_root = root.resolve()
+        except OSError:
+            self.incomplete_sources["grok"] = self.incomplete_sources.get("grok", 0) + 1
+            return []
+        found: list[Path] = []
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        usage_path = Path(entry.path) / "usage.json"
+                        info = usage_path.lstat()
+                        if not S_ISREG(info.st_mode):
+                            continue
+                        if usage_path.resolve().is_relative_to(resolved_root):
+                            found.append(usage_path)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as error:
+                        if error.errno not in (errno.ENOENT, errno.ENOTDIR):
+                            self.incomplete_sources["grok"] = self.incomplete_sources.get("grok", 0) + 1
+        except OSError:
+            self.incomplete_sources["grok"] = self.incomplete_sources.get("grok", 0) + 1
+            return []
+        return sorted(set(found))
+
+    @staticmethod
+    def _grok_ownership_key(path: Path) -> tuple[float, str]:
+        try:
+            info = path.stat()
+            created = getattr(info, "st_birthtime", None)
+            stamp = float(created) if created is not None else float(info.st_mtime)
+        except OSError:
+            stamp = float("inf")
+        return stamp, str(path)
+
+    def _parse_grok_host_usage(
+        self, path: Path, source: SourceObservation, generation: int, observed: str
+    ) -> list[UsageFact]:
+        descriptor = _open_regular(path)
+        if descriptor is None:
+            raise ParserError("source unreadable")
+        try:
+            with os.fdopen(descriptor, "rb") as handle:
+                raw = handle.read(MAX_GROK_HOST_USAGE_BYTES + 1)
+        except OSError as error:
+            raise ParserError("source unreadable") from error
+        if len(raw) > MAX_GROK_HOST_USAGE_BYTES:
+            raise ParserError("oversized Grok host usage")
+        try:
+            root = json.loads(raw)
+        except (ValueError, UnicodeDecodeError, RecursionError) as error:
+            raise ParserError("invalid Grok host usage") from error
+        if not isinstance(root, dict):
+            raise ParserError("invalid Grok host usage root")
+        session = root.get("sessionId")
+        if not isinstance(session, str) or session != path.parent.name or not self._valid_event_text(session):
+            raise ParserError("Grok host usage sessionId mismatch")
+        turns = root.get("turns")
+        if not isinstance(turns, list):
+            raise ParserError("invalid Grok host usage turns")
+        facts: list[UsageFact] = []
+        session_pseudonym = self._session("grok", session, source)
+        for turn in turns:
+            if not isinstance(turn, dict):
+                raise ParserError("invalid Grok host usage turn")
+            raw_turn_id = turn.get("turnId")
+            turn_id = raw_turn_id.strip() if isinstance(raw_turn_id, str) else ""
+            raw_ended = turn.get("endedAt")
+            if not turn_id or not isinstance(raw_ended, str):
+                raise ParserError("missing Grok host usage turn metadata")
+            try:
+                parsed_ended = _iso_datetime(raw_ended)
+            except ValueError as error:
+                raise ParserError("invalid Grok host usage timestamp") from error
+            if parsed_ended.tzinfo is None:
+                raise ParserError("naive Grok host usage timestamp")
+            occurred = timestamp(parsed_ended)
+            raw_model_usage = turn.get("modelUsage")
+            if isinstance(raw_model_usage, dict) and raw_model_usage:
+                rows = raw_model_usage
+            else:
+                primary = turn.get("primaryModelId")
+                rows = {primary: turn} if isinstance(primary, str) and primary else {}
+            turn_calls = _int(turn.get("modelCalls"))
+            for model in sorted(key for key in rows if isinstance(key, str) and key):
+                counts = rows[model]
+                if not isinstance(counts, dict) or not self._valid_event_text(turn_id, model):
+                    continue
+                prompt = _int(counts.get("inputTokens"))
+                cache_read = min(prompt, _int(counts.get("cachedReadTokens")))
+                cache_write = min(prompt - cache_read, _int(counts.get("cacheCreationTokens")))
+                output = _int(counts.get("outputTokens"))
+                if not (prompt or output):
+                    continue
+                raw_calls = counts.get("modelCalls")
+                calls = _int(raw_calls) if raw_calls is not None else turn_calls
+                if raw_calls is not None:
+                    request_count = max(1, _int(raw_calls))
+                elif len(rows) == 1 and turn.get("modelCalls") is not None:
+                    request_count = max(1, turn_calls)
+                else:
+                    request_count = 1
+                facts.append(
+                    UsageFact(
+                        source.source_key,
+                        generation,
+                        opaque_key(self.secret, "grok-turn", turn_id, model),
+                        "grok",
+                        occurred,
+                        observed,
+                        self._bounded_text(model, 128),
+                        input_tokens=prompt - cache_read - cache_write,
+                        output_tokens=output,
+                        cache_read_tokens=cache_read,
+                        cache_creation_tokens=cache_write,
+                        request_count=request_count,
+                        service_tier="turn-aggregate" if calls > 1 else None,
+                        accounting="exact",
+                        portable_id=self._native_id("grokBuild", event_id=turn_id, model=model),
+                        session_pseudonym=session_pseudonym,
+                        request_status="succeeded",
+                    )
+                )
+        return facts
+
+    def _scan_grok_host_usage(
+        self, files: list[Path], observed: str, seen: set[str]
+    ) -> tuple[list[UsageFact], list[SourceObservation], int]:
+        facts: list[UsageFact] = []
+        sources: list[SourceObservation] = []
+        incomplete = 0
+        for path in sorted(files, key=self._grok_ownership_key):
+            try:
+                source, generation = self._registered("grok", path)
+                if generation is None:
+                    incomplete += 1
+                    continue
+                candidates = self._parse_grok_host_usage(path, source, generation, observed)
+            except (ParserError, OSError, OverflowError, ValueError) as exc:
+                incomplete += 1
+                logger.warning("skipping unreadable Grok host usage file (%s)", type(exc).__name__)
+                continue
+            sources.append(replace(source, complete=True))
+            for fact in candidates:
+                if fact.event_key not in seen:
+                    seen.add(fact.event_key)
+                    facts.append(fact)
+        return facts, sources, incomplete
+
     def _scan_grok(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
+        unified = self._grok_host_usage_files()
+        migrated = {path.parent.name for path in unified}
+        seen: set[str] = set()
+        unified_facts, unified_sources, unified_incomplete = self._scan_grok_host_usage(
+            unified, observed, seen
+        )
         root = self.home / ".grok/sessions"
-        candidates = self._files("grok", root, name="updates.jsonl")
+        candidates = [
+            path
+            for path in self._files("grok", root, name="updates.jsonl")
+            if path.parent.name not in migrated
+        ]
         if self.v2:
-            return self._scan_grok_turns(candidates, observed)
+            legacy_facts, legacy_sources, legacy_status = self._scan_grok_turns(
+                candidates, observed, seen=seen
+            )
+            self.incomplete_sources["grok"] = self.incomplete_sources.get("grok", 0) + unified_incomplete
+            facts = unified_facts + legacy_facts
+            sources = unified_sources + legacy_sources
+            total_files = len(unified) + len(candidates)
+            if not facts and self.omitted_total_only:
+                status = "unsupported"
+            elif sources:
+                status = "ok"
+            elif total_files:
+                status = "error"
+            else:
+                status = "absent"
+            return facts, sources, status
         updates_parents = {path.parent for path in candidates}
         candidates += [
             path
             for path in self._files("grok", root, name="events.jsonl")
-            if path.parent not in updates_parents
+            if path.parent not in updates_parents and path.parent.name not in migrated
         ]
         files = sorted(set(candidates))
-        facts: list[UsageFact] = []
-        sources: list[SourceObservation] = []
-        incomplete = 0
+        facts: list[UsageFact] = list(unified_facts)
+        sources: list[SourceObservation] = list(unified_sources)
+        incomplete = unified_incomplete
         for path in files:
             source, generation = self._registered("grok", path)
             sources.append(source)
@@ -1284,7 +1469,7 @@ class UsageScanner:
                     )
                 )
         self.incomplete_sources["grok"] = self.incomplete_sources.get("grok", 0) + incomplete
-        return facts, sources, "ok" if files else "absent"
+        return facts, sources, "ok" if (unified or files) else "absent"
 
     @staticmethod
     def _grok_summary_date(directory):
@@ -1304,8 +1489,9 @@ class UsageScanner:
         except (OSError, ValueError, OverflowError, RecursionError):
             return None, False
 
-    def _scan_grok_turns(self, files, observed):
-        facts, sources, seen = [], [], set()
+    def _scan_grok_turns(self, files, observed, *, seen=None):
+        facts, sources = [], []
+        seen = seen if seen is not None else set()
         incomplete = 0
         ordered = [(self._grok_summary_date(path.parent), path) for path in files]
         for (created, fork), path in sorted(ordered, key=lambda row: (row[0][0] or 0, row[1])):

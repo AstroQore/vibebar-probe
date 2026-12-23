@@ -59,6 +59,7 @@ BindReadOnlyPaths=-/root/.gemini/antigravity/conversations
 BindReadOnlyPaths=-/root/.gemini/antigravity-cli/conversations
 BindReadOnlyPaths=-/root/.gemini/antigravity-ide/conversations
 BindReadOnlyPaths=-/root/.grok/sessions
+BindReadOnlyPaths=-/root/.grok/agent-host/sessions
 ReadWritePaths=/var/lib/vibebar-probe
 # Core-key auto-follow rewrites profiles/%i/config.json in place when the
 # workspace rotates its Core. ProtectSystem=strict mounts /etc read-only and

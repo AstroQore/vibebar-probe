@@ -79,7 +79,9 @@ Initial parsers may read only the configured equivalents of:
   only `gen_metadata(idx, data)`, `trajectory_metadata_blob(id, data)`, and
   `steps(metadata)` to place token records on the clock.
 - Grok CLI: `.grok/sessions/**/updates.jsonl`, with documented sibling metadata
-  used for model attribution and the fork boundary in `summary.json`.
+  used for model attribution and the fork boundary in `summary.json`, plus
+  unified Grok Build CLI `.grok/agent-host/sessions/<id>/usage.json`
+  (self-contained; never reads `session.sqlite` or transcripts).
 
 Never add auth files or broad config directories to this list. Codex service
 tier should be an explicit probe setting instead of reading an entire config
