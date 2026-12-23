@@ -1301,41 +1301,58 @@ class UsageScanner:
             return []
         return sorted(set(found))
 
-    def _load_grok_first_seen(self) -> dict[str, float]:
+    def _load_grok_first_seen(self) -> tuple[dict[str, float], bool]:
         if self.state_directory is None:
-            return {}
+            return {}, True
         store_path = self.state_directory / "grok-ownership.json"
+        try:
+            info = store_path.lstat()
+        except FileNotFoundError:
+            return {}, True
+        except OSError:
+            logger.warning("could not stat Grok ownership timestamps")
+            return {}, False
+        if not S_ISREG(info.st_mode):
+            logger.warning("Grok ownership store is not a regular file")
+            return {}, False
         descriptor = _open_regular(store_path)
         if descriptor is None:
-            return {}
+            logger.warning("could not open Grok ownership timestamps")
+            return {}, False
         try:
             with os.fdopen(descriptor, "rb") as handle:
                 raw = handle.read(GROK_OWNERSHIP_MAX_BYTES + 1)
             if len(raw) > GROK_OWNERSHIP_MAX_BYTES:
-                return {}
+                logger.warning("Grok ownership store exceeds size limit")
+                return {}, False
             data = json.loads(raw)
         except (OSError, ValueError, RecursionError):
-            return {}
+            logger.warning("Grok ownership store is corrupt or unreadable")
+            return {}, False
         if not isinstance(data, dict) or data.get("version") != 1:
-            return {}
+            logger.warning("Grok ownership store has invalid header")
+            return {}, False
         entries = data.get("first_seen")
         if not isinstance(entries, dict):
-            return {}
+            logger.warning("Grok ownership store has invalid entries")
+            return {}, False
         loaded: dict[str, float] = {}
         for key, value in entries.items():
-            if (
+            if not (
                 isinstance(key, str)
                 and 32 <= len(key) <= 96
                 and isinstance(value, (int, float))
                 and not isinstance(value, bool)
                 and math.isfinite(value)
             ):
-                loaded[key] = float(value)
-        return loaded
+                logger.warning("Grok ownership store contains malformed entry")
+                return {}, False
+            loaded[key] = float(value)
+        return loaded, True
 
-    def _save_grok_first_seen(self, first_seen: dict[str, float]) -> None:
+    def _save_grok_first_seen(self, first_seen: dict[str, float]) -> bool:
         if self.state_directory is None:
-            return
+            return True
         if len(first_seen) > GROK_OWNERSHIP_MAX_ENTRIES:
             ordered = sorted(first_seen.items(), key=lambda item: item[1])
             first_seen = dict(ordered[-GROK_OWNERSHIP_MAX_ENTRIES:])
@@ -1351,8 +1368,10 @@ class UsageScanner:
                     json.dumps({"version": 1, "first_seen": first_seen}, separators=(",", ":")).encode("ascii")
                 )
             stage.replace(store_path)
+            return True
         except OSError:
             logger.warning("could not persist Grok ownership timestamps")
+            return False
         finally:
             if stage is not None:
                 try:
@@ -1589,9 +1608,30 @@ class UsageScanner:
             )
         return facts, source, int(read.incomplete)
 
-    def _has_registered_v1_source(self, source_key: str) -> bool:
-        has_source = getattr(getattr(self.generation, "__self__", None), "has_source", None)
-        return bool(has_source(source_key)) if callable(has_source) else False
+    def _grok_v1_session_kind(self, session_id: str, root: Path, host_root: Path) -> str | None:
+        state = getattr(self.generation, "__self__", None)
+        lookup = getattr(state, "grok_v1_session_kind", None)
+        if not callable(lookup):
+            return None
+        session_key = opaque_key(self.secret, "grok-v1-session", session_id)
+        legacy_keys = tuple(
+            opaque_key(self.secret, "source", "grok", str((root / session_id / filename).resolve()))
+            for filename in ("updates.jsonl", "events.jsonl")
+        )
+        unified_keys = (
+            opaque_key(self.secret, "source", "grok", str((host_root / session_id / "usage.json").resolve())),
+        )
+        return lookup(
+            session_key,
+            legacy_source_keys=legacy_keys,
+            unified_source_keys=unified_keys,
+        )
+
+    def _pin_grok_v1_session(self, session_id: str, kind: str) -> None:
+        state = getattr(self.generation, "__self__", None)
+        pin = getattr(state, "pin_grok_v1_session", None)
+        if callable(pin):
+            pin(opaque_key(self.secret, "grok-v1-session", session_id), kind)
 
     def _is_retired_v2_source(self, source_key: str) -> bool:
         is_retired = getattr(getattr(self.generation, "__self__", None), "is_retired", None)
@@ -1628,6 +1668,7 @@ class UsageScanner:
     def _scan_grok(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
         unified = self._grok_host_usage_files()
         root = self.home / ".grok/sessions"
+        host_root = self.home / ".grok/agent-host/sessions"
         legacy_updates = self._files("grok", root, name="updates.jsonl")
         if self.v2:
             all_legacy = list(legacy_updates)
@@ -1650,27 +1691,36 @@ class UsageScanner:
             if self.v2 and self._is_retired_v2_source(legacy_key):
                 continue
             legacy_sessions_on_disk.add(path.parent.name)
+        unified_sessions_on_disk = {path.parent.name for path in unified}
+
+        v1_session_kinds: dict[str, str | None] = {}
+        if not self.v2:
+            for sid in sorted(unified_sessions_on_disk | legacy_sessions_on_disk):
+                v1_session_kinds[sid] = self._grok_v1_session_kind(sid, root, host_root)
 
         incomplete = 0
         parsed_unified: dict[Path, tuple[str, list[dict[str, Any]], bool]] = {}
         migrated: set[str] = set()
         for path in unified:
-            if not self.v2:
-                sid_hint = path.parent.name
-                if any(
-                    self._has_registered_v1_source(
-                        opaque_key(self.secret, "source", "grok", str((root / sid_hint / filename).resolve()))
-                    )
-                    for filename in ("updates.jsonl", "events.jsonl")
-                ):
-                    # Frozen v1 keeps legacy-registered sessions on their legacy source.
-                    continue
+            sid_hint = path.parent.name
+            if not self.v2 and v1_session_kinds.get(sid_hint) == "legacy":
+                # Frozen v1 keeps legacy-pinned sessions on their legacy source.
+                if sid_hint not in legacy_sessions_on_disk:
+                    incomplete += 1
+                continue
             try:
                 session, rows, file_complete = self._parse_grok_host_usage_raw(path)
                 self._validate_grok_host_rows(session, rows, observed)
             except (ParserError, OSError, OverflowError, ValueError) as exc:
                 incomplete += 1
                 logger.warning("skipping unreadable Grok host usage file (%s)", type(exc).__name__)
+                continue
+            if not self.v2 and v1_session_kinds.get(session) == "unified":
+                if file_complete and rows:
+                    parsed_unified[path] = (session, rows, file_complete)
+                else:
+                    # Pinned unified source became empty or incomplete; mark incomplete and do not switch.
+                    incomplete += 1
                 continue
             if file_complete and rows:
                 migrated.add(session)
@@ -1689,6 +1739,11 @@ class UsageScanner:
             legacy_key = opaque_key(self.secret, "source", "grok", str(path.resolve()))
             if self.v2 and self._is_retired_v2_source(legacy_key):
                 continue
+            if not self.v2 and v1_session_kinds.get(sid) == "unified":
+                # Frozen v1 keeps unified-pinned sessions off legacy forever.
+                if sid not in unified_sessions_on_disk:
+                    incomplete += 1
+                continue
             if sid in migrated:
                 if self.v2:
                     retired_by_session[sid].add(legacy_key)
@@ -1700,14 +1755,23 @@ class UsageScanner:
                     candidate = root / sid / filename
                     retired_by_session[sid].add(opaque_key(self.secret, "source", "grok", str(candidate.resolve())))
 
-        first_seen = self._load_grok_first_seen()
-        dirty = [False]
-        ordered_files = sorted(
-            list(parsed_unified.keys()) + active_legacy,
-            key=lambda path: self._grok_ownership_key(path, first_seen, dirty),
-        )
-        if dirty[0]:
-            self._save_grok_first_seen(first_seen)
+        candidate_files = list(parsed_unified.keys()) + active_legacy
+        ordered_files: list[Path] = []
+        if candidate_files:
+            first_seen, ownership_ok = self._load_grok_first_seen()
+            if not ownership_ok:
+                incomplete += 1
+                self.incomplete_sources["grok"] = self.incomplete_sources.get("grok", 0) + incomplete
+                return [], [], "error"
+            dirty = [False]
+            ordered_files = sorted(
+                candidate_files,
+                key=lambda path: self._grok_ownership_key(path, first_seen, dirty),
+            )
+            if dirty[0] and not self._save_grok_first_seen(first_seen):
+                incomplete += 1
+                self.incomplete_sources["grok"] = self.incomplete_sources.get("grok", 0) + incomplete
+                return [], [], "error"
 
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
@@ -1725,6 +1789,7 @@ class UsageScanner:
                     incomplete += 1
                     continue
                 session_pseudonym = self._session("grok", session, source)
+                session_facts: list[UsageFact] = []
                 for row in rows:
                     turn_id = row["turn_id"]
                     model = row["model"]
@@ -1749,7 +1814,10 @@ class UsageScanner:
                     )
                     if fact.event_key not in seen:
                         seen.add(fact.event_key)
-                        facts.append(fact)
+                        session_facts.append(fact)
+                facts.extend(session_facts)
+                if not self.v2 and session_facts:
+                    self._pin_grok_v1_session(session, "unified")
                 sources.append(replace(source, complete=file_complete))
                 if not file_complete:
                     incomplete += 1
@@ -1762,6 +1830,8 @@ class UsageScanner:
             else:
                 legacy_facts, legacy_source, legacy_inc = self._scan_one_grok_legacy_v1(path, observed)
                 facts.extend(legacy_facts)
+                if legacy_facts:
+                    self._pin_grok_v1_session(path.parent.name, "legacy")
                 sources.append(legacy_source)
                 incomplete += legacy_inc
 

@@ -49,12 +49,15 @@ sudo /opt/vibebar-probe/current/vibebar-probe status
 
 ### 更新与回滚
 
-同样下载并校验新版本，解压后执行：
+同样下载并校验新版本，解压后直接执行发布包内的更新脚本：
 
 ```sh
-sudo /usr/local/sbin/vibebar-probe-update \
-  --bundle "$PWD/vibebar-probe-<version>-linux-x86_64"
+sudo ./vibebar-probe-<version>-linux-x86_64/update.sh
 ```
+
+直接执行包内的 `update.sh` 可确保新版本附带的 unit 与 drop-in 迁移在首次升级时即
+生效。安装此版本后，`/usr/local/sbin/vibebar-probe-update --bundle DIR` 也会在校验
+`SHA256SUMS` 后转交执行 `DIR` 内的 `update.sh`。
 
 更新器会校验二进制、执行离线自检、停止活跃 Probe 服务、备份
 `/var/lib/vibebar-probe`、原子切换 `current`，并确认服务保持运行；失败时自动切回

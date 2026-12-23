@@ -102,5 +102,5 @@ Installation complete. No inbound port was opened.
 
 Future verified bundles update with:
 
-   /usr/local/sbin/vibebar-probe-update --bundle /path/to/extracted-bundle
+   /path/to/extracted-bundle/update.sh
 EOF

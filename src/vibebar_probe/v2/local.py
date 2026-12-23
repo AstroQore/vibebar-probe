@@ -228,7 +228,6 @@ class Local:
         skipped = 0
         reconcile = {source.source_key: set() for source in sources
                      if source.complete and source.tool in ("codex", "grok", "claude")}
-        valid_counts = Counter()
         invalid_sources = set()
         with self.db:
             rejected = self.apply_sources(plan, sources) if plan is not None else set()
@@ -251,7 +250,6 @@ class Local:
                     skipped += 1
                     invalid_sources.add(fact.source_key)
                     continue
-                valid_counts[fact.source_key] += 1
                 if hour < cutoff:
                     continue
                 if fact.source_key in reconcile:
@@ -276,7 +274,6 @@ class Local:
                         and source.retires
                         and source.source_key not in rejected
                         and source.source_key not in invalid_sources
-                        and valid_counts[source.source_key] > 0
                     ):
                         self._retire_sources(plan, source.source_key, source.retires)
             for source, keep in reconcile.items():

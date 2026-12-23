@@ -3,7 +3,7 @@ set -euo pipefail
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
 migrator="$root/scripts/migrate-legacy-dropin.sh"
-temporary="$(mktemp -d)"
+temporary="$(CDPATH= cd -- "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$temporary"' EXIT
 
 default_dropin="$temporary/default-runtime.conf"
@@ -132,3 +132,149 @@ set -e
 [[ "$fail_rc" -eq 42 ]]
 cmp "$fail_observed.backup" "$fail_observed"
 ! grep -Fq 'Updated observed-home drop-in:' "$fail_stdout"
+
+# End-to-end updater tests in a sandboxed root:
+# 1. Re-running the same release bundle when an older updater already updated
+#    current + units without adding /.grok/agent-host/sessions to 10-observed-home.conf
+#    must NOT exit early as "already current"; it must migrate the drop-in and restart.
+# 2. A subsequent run when already migrated exits early as "already current".
+# 3. Installed vibebar-probe-update delegates to the verified bundle update.sh.
+sandbox="$temporary/sandbox"
+fake_bin="$sandbox/bin"
+bundle="$sandbox/bundle"
+mkdir -p \
+  "$fake_bin" \
+  "$bundle/systemd" \
+  "$sandbox/opt/vibebar-probe/releases" \
+  "$sandbox/etc/systemd/system/vibebar-probe.service.d" \
+  "$sandbox/etc/systemd/system/vibebar-probe@.service.d" \
+  "$sandbox/etc/vibebar-probe" \
+  "$sandbox/var/lib/vibebar-probe" \
+  "$sandbox/usr/local/sbin"
+
+cat > "$bundle/vibebar-probe" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  version) echo "0.3.0" ;;
+  self-test) exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod 0755 "$bundle/vibebar-probe"
+printf '0.3.0\n' > "$bundle/VERSION"
+printf 'AGPL-3.0-only\n' > "$bundle/LICENSE"
+cp "$root/scripts/migrate-legacy-dropin.sh" "$bundle/migrate-legacy-dropin.sh"
+cp "$root/deploy/systemd/vibebar-probe.service" "$bundle/systemd/vibebar-probe.service"
+cp "$root/deploy/systemd/vibebar-probe@.service" "$bundle/systemd/vibebar-probe@.service"
+
+# Rewrite absolute host paths and root check in a copy of scripts/update.sh for sandbox execution.
+sed \
+  -e "s|\[\[ \${EUID:-\$(id -u)} -eq 0 \]\]|true|g" \
+  -e "s|/opt/vibebar-probe|$sandbox/opt/vibebar-probe|g" \
+  -e "s|/etc/systemd/system|$sandbox/etc/systemd/system|g" \
+  -e "s|/etc/vibebar-probe|$sandbox/etc/vibebar-probe|g" \
+  -e "s|/var/lib/vibebar-probe|$sandbox/var/lib/vibebar-probe|g" \
+  -e "s|/usr/local/sbin/vibebar-probe-update|$sandbox/usr/local/sbin/vibebar-probe-update|g" \
+  "$root/scripts/update.sh" > "$bundle/update.sh"
+chmod 0755 "$bundle/update.sh"
+(
+  cd "$bundle"
+  sha256sum \
+    vibebar-probe \
+    LICENSE \
+    update.sh \
+    migrate-legacy-dropin.sh \
+    systemd/vibebar-probe.service \
+    systemd/vibebar-probe@.service > SHA256SUMS
+)
+
+# Fake systemctl, sleep, and GNU-compatible mv -Tf.
+systemctl_log="$sandbox/systemctl.log"
+cat > "$fake_bin/systemctl" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$systemctl_log"
+case "\${1:-}" in
+  list-units)
+    echo "vibebar-probe.service loaded active running VibeBar Probe"
+    ;;
+  is-active)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+chmod 0755 "$fake_bin/systemctl"
+
+cat > "$fake_bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod 0755 "$fake_bin/sleep"
+
+cat > "$fake_bin/mv" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-Tf" ]]; then
+  shift
+  rm -f "$2"
+  exec /bin/mv "$1" "$2"
+fi
+exec /bin/mv "$@"
+EOF
+chmod 0755 "$fake_bin/mv"
+
+# Pre-populate state as if an old 0.3.0 updater already installed the new release & units,
+# but did NOT migrate 10-observed-home.conf.
+bin_hash="$(sha256sum "$bundle/vibebar-probe" | awk '{print $1}')"
+rel_dir="$sandbox/opt/vibebar-probe/releases/0.3.0-${bin_hash:0:12}"
+mkdir -p "$rel_dir"
+cp "$bundle/vibebar-probe" "$rel_dir/vibebar-probe"
+ln -s "$rel_dir" "$sandbox/opt/vibebar-probe/current"
+cp "$bundle/systemd/vibebar-probe.service" "$sandbox/etc/systemd/system/vibebar-probe.service"
+cp "$bundle/systemd/vibebar-probe@.service" "$sandbox/etc/systemd/system/vibebar-probe@.service"
+cat > "$sandbox/etc/systemd/system/vibebar-probe.service.d/10-observed-home.conf" <<'EOF'
+[Service]
+BindReadOnlyPaths=-/home/example/.codex/sessions
+BindReadOnlyPaths=-/home/example/.grok/sessions
+EOF
+
+# Re-running the same bundle must repair the missing drop-in mount and reload/restart.
+: > "$systemctl_log"
+rerun_out="$sandbox/rerun.out"
+PATH="$fake_bin:$PATH" bash "$bundle/update.sh" --bundle "$bundle" > "$rerun_out" 2>&1
+grep -Fxq 'BindReadOnlyPaths=-/home/example/.grok/agent-host/sessions' \
+  "$sandbox/etc/systemd/system/vibebar-probe.service.d/10-observed-home.conf"
+grep -Fq 'daemon-reload' "$systemctl_log"
+grep -Fq 'start vibebar-probe.service' "$systemctl_log"
+! grep -Fq 'is already current' "$rerun_out"
+
+# Running a second time now that the drop-in is migrated must exit early without restarting.
+: > "$systemctl_log"
+second_out="$sandbox/second.out"
+PATH="$fake_bin:$PATH" bash "$bundle/update.sh" --bundle "$bundle" > "$second_out" 2>&1
+grep -Fq 'VibeBar Probe 0.3.0 is already current' "$second_out"
+! grep -Fq 'start vibebar-probe.service' "$systemctl_log"
+
+# Installed vibebar-probe-update must delegate to the bundle's verified update.sh.
+delegate_bundle="$sandbox/delegate-bundle"
+cp -R "$bundle" "$delegate_bundle"
+cat > "$delegate_bundle/update.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "DELEGATED_TO_BUNDLE_UPDATE_SH:$*"
+exit 0
+EOF
+chmod 0755 "$delegate_bundle/update.sh"
+(
+  cd "$delegate_bundle"
+  sha256sum \
+    vibebar-probe \
+    LICENSE \
+    update.sh \
+    migrate-legacy-dropin.sh \
+    systemd/vibebar-probe.service \
+    systemd/vibebar-probe@.service > SHA256SUMS
+)
+delegate_out="$sandbox/delegate.out"
+PATH="$fake_bin:$PATH" bash "$sandbox/usr/local/sbin/vibebar-probe-update" --bundle "$delegate_bundle" > "$delegate_out" 2>&1
+grep -Fq "DELEGATED_TO_BUNDLE_UPDATE_SH:--bundle $delegate_bundle" "$delegate_out"

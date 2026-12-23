@@ -59,12 +59,17 @@ sudo /opt/vibebar-probe/current/vibebar-probe status
 
 ### Update and rollback
 
-Download and verify the newer bundle in the same way, extract it, then run:
+Download and verify the newer bundle in the same way, extract it, then run the
+bundled updater:
 
 ```sh
-sudo /usr/local/sbin/vibebar-probe-update \
-  --bundle "$PWD/vibebar-probe-<version>-linux-x86_64"
+sudo ./vibebar-probe-<version>-linux-x86_64/update.sh
 ```
+
+Running the bundled `update.sh` ensures any new unit or drop-in migrations
+shipped with that release execute on the first upgrade. Once this updater is
+installed, `/usr/local/sbin/vibebar-probe-update --bundle DIR` also delegates
+to the verified `update.sh` inside `DIR`.
 
 The updater verifies the bundled executable, runs its offline self-test,
 stops active Probe units, backs up `/var/lib/vibebar-probe`, switches the
