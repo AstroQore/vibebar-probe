@@ -43,7 +43,7 @@ keeps pending commits for later retry.
 | Codex | `.codex/sessions` and `.codex/archived_sessions` | Native response records and unmatched token-counter deltas |
 | Claude Code | `.claude/projects` and `.config/claude/projects` | Assistant-message usage with native message/request identity |
 | AntiGravity | Allowlisted `.gemini` conversation databases | Read-only metadata, with anonymous event IDs |
-| Grok Build | `.grok/sessions` | Native per-model turn usage where available |
+| Grok Build | `.grok/sessions` and `.grok/agent-host/sessions` | Native per-model turn usage where available |
 
 The transport contains counted token components and model metadata. The
 probe sets `project` to null, uses keyed session pseudonyms, and hashes

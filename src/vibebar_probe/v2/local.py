@@ -181,6 +181,16 @@ class Local:
                 continue
             for old in retired:
                 self.drop_source(old, None)
+            if source.complete and source.retires:
+                for retired_path_key in source.retires:
+                    old_key = plan.locations.get(retired_path_key, retired_path_key)
+                    for target_key in ({old_key, retired_path_key} - {key}):
+                        self.drop_source(target_key, None)
+                        self.db.execute("DELETE FROM sources WHERE key = ?", (target_key,))
+                        self.db.execute(
+                            "DELETE FROM locations WHERE source = ? OR path_key = ?",
+                            (target_key, retired_path_key),
+                        )
             self.db.execute("INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?)",
                             (key, source.file_identity, source.size, generation))
             self.db.execute("DELETE FROM locations WHERE source = ? AND path_key != ?", (key, path_key))

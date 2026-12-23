@@ -231,6 +231,19 @@ class ParserParityTests(unittest.TestCase):
                         "grok-4-fast": {"inputTokens": 60, "outputTokens": 20},
                     },
                 },
+                {
+                    "turnId": "turn-4-ten-calls",
+                    "endedAt": "2030-01-01T12:20:00Z",
+                    "modelUsage": {
+                        "grok-4.7": {
+                            "modelCalls": 10,
+                            "inputTokens": 300000,
+                            "cachedReadTokens": 200000,
+                            "outputTokens": 40,
+                            "reasoningTokens": 30,
+                        }
+                    },
+                },
             ],
             extra={"summary": {"prompt": secret_prompt, "token": secret_token}},
         )
@@ -249,8 +262,8 @@ class ParserParityTests(unittest.TestCase):
 
         self.assertEqual(v1_result.statuses["grok"], "ok")
         self.assertEqual(v2_result.statuses["grok"], "ok")
-        self.assertEqual(len(v1_result.facts), 5)
-        self.assertEqual(len(v2_result.facts), 5)
+        self.assertEqual(len(v1_result.facts), 6)
+        self.assertEqual(len(v2_result.facts), 6)
 
         # v1 and v2 share the exact same parsed fact fields.
         def summary(facts):
@@ -277,12 +290,11 @@ class ParserParityTests(unittest.TestCase):
 
         t1_g4 = by_turn_model[("2030-01-01T12:05:00Z", "grok-4")]
         self.assertEqual((t1_g4.input_tokens, t1_g4.output_tokens, t1_g4.cache_read_tokens, t1_g4.cache_creation_tokens), (250, 250, 600, 150))
-        self.assertEqual((t1_g4.reasoning_tokens, t1_g4.total_only_tokens, t1_g4.request_count, t1_g4.service_tier), (0, None, 3, "turn-aggregate"))
-        self.assertEqual(t1_g4.portable_id, UsageScanner._native_id("grokBuild", event_id="turn-1", model="grok-4"))
+        self.assertEqual((t1_g4.reasoning_tokens, t1_g4.total_only_tokens, t1_g4.request_count, t1_g4.service_tier), (0, None, 1, "turn-aggregate"))
 
         t1_fast = by_turn_model[("2030-01-01T12:05:00Z", "grok-4-fast")]
         self.assertEqual((t1_fast.input_tokens, t1_fast.output_tokens, t1_fast.cache_read_tokens, t1_fast.cache_creation_tokens), (300, 100, 100, 0))
-        self.assertEqual((t1_fast.request_count, t1_fast.service_tier), (2, "turn-aggregate"))
+        self.assertEqual((t1_fast.request_count, t1_fast.service_tier), (1, "turn-aggregate"))
 
         t2 = by_turn_model[("2030-01-01T12:10:00Z", "grok-4")]
         self.assertEqual((t2.input_tokens, t2.output_tokens, t2.cache_read_tokens, t2.cache_creation_tokens), (150, 50, 100, 50))
@@ -294,12 +306,17 @@ class ParserParityTests(unittest.TestCase):
         self.assertEqual((t3_g4.request_count, t3_g4.service_tier), (1, "turn-aggregate"))
         self.assertEqual((t3_fast.request_count, t3_fast.service_tier), (1, "turn-aggregate"))
 
+        # Matches Mac UsageRecoveryTests: modelCalls=10 still counts as 1 request with turn-aggregate tier.
+        t4 = by_turn_model[("2030-01-01T12:20:00Z", "grok-4.7")]
+        self.assertEqual((t4.input_tokens, t4.output_tokens, t4.cache_read_tokens, t4.cache_creation_tokens), (100000, 40, 200000, 0))
+        self.assertEqual((t4.request_count, t4.service_tier), (1, "turn-aggregate"))
+
         # Validate v2 wire schema and payload allowlist (no secrets/paths/raw sessionId).
         self.assertEqual(len(changed), 1)
         _, payload, _ = changed[0]
         validate_hour(payload)
         self.assertEqual(payload["harness"], "grokBuild")
-        self.assertEqual(len(payload["events"]), 5)
+        self.assertEqual(len(payload["events"]), 6)
         for serialized in (
             canonical_json([fact.operation() for fact in v1_result.facts]).decode(),
             canonical_json(payload).decode(),
@@ -515,8 +532,8 @@ class ParserParityTests(unittest.TestCase):
                 ("2030-01-01T12:00:10Z", 12, 18, 95),
             )
             self.assertEqual(
-                (by_model["MODEL_PLACEHOLDER_M1"].occurred_at, by_model["MODEL_PLACEHOLDER_M1"].input_tokens,
-                 by_model["MODEL_PLACEHOLDER_M1"].output_tokens, by_model["MODEL_PLACEHOLDER_M1"].cache_read_tokens),
+                (by_model["gemini-default"].occurred_at, by_model["gemini-default"].input_tokens,
+                 by_model["gemini-default"].output_tokens, by_model["gemini-default"].cache_read_tokens),
                 ("2030-01-01T12:00:30Z", 20, 11, 0),
             )
             self.assertEqual(
@@ -530,7 +547,7 @@ class ParserParityTests(unittest.TestCase):
                 ("2030-01-01T12:01:00Z", 8, 12),
             )
             # In v1, missing field 3 fallback must zero reasoning/tool so it is never double-counted.
-            v1_step = next(f for f in v1_res.facts if f.model == "MODEL_PLACEHOLDER_M1")
+            v1_step = next(f for f in v1_res.facts if f.model == "gemini-default")
             self.assertEqual((v1_step.output_tokens, v1_step.reasoning_tokens, v1_step.tool_tokens), (11, 0, 0))
 
             # Corrupt sibling_db -> conv-clocks.db still scans, existing data in v1 and v2 is not reset.
@@ -580,3 +597,414 @@ class ParserParityTests(unittest.TestCase):
                 self.assertEqual(res.statuses["antigravity"], "ok")
                 tools = {fact.tool for fact in res.facts}
                 self.assertEqual(tools, {"grok", "antigravity"})
+
+    def test_grok_unified_portable_id_matches_mac_fixed_vectors(self):
+        # Fixed vectors from VibeBarCoreTests/Fixtures/device-sync-v2/usage.json.
+        self._write_grok_host_usage(
+            self.root,
+            "session-vectors",
+            [
+                {
+                    "turnId": "synthetic-event",
+                    "endedAt": "2030-01-01T12:00:00Z",
+                    "modelUsage": {
+                        "synthetic-model": {"outputTokens": 1},
+                        "model-b": {"outputTokens": 1},
+                    },
+                }
+            ],
+        )
+        facts = {fact.model: fact.portable_id for fact in self.scan(v2=True).facts if fact.tool == "grok"}
+        self.assertEqual(
+            facts,
+            {
+                "synthetic-model": "_cZqiQlIgKCN5WLiflaxtqgBGTsXGk-YYfRaPyvOL88",
+                "model-b": "AFj5zvXAhTzPshU2LZasy113QHH77YSTnc_C_Wtb9K8",
+            },
+        )
+
+    def test_grok_migration_retires_legacy_source_in_v1_and_v2_idempotently(self):
+        session_id = "11111111-2222-4333-8444-555555555555"
+        legacy_path = self.root / ".grok/sessions" / session_id / "updates.jsonl"
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        legacy_path.write_text(
+            "".join(
+                json.dumps(row) + "\n"
+                for row in (
+                    {
+                        "_meta": {"totalTokens": 120, "agentTimestampMs": EPOCH * 1000},
+                        "params": {
+                            "sessionId": session_id,
+                            "_meta": {
+                                "agentTimestampMs": EPOCH * 1000,
+                                "eventId": "aaaaaaaa-1111-4222-8333-444444444444-0",
+                            },
+                            "update": {
+                                "sessionUpdate": "turn_completed",
+                                "usage": {"modelUsage": {"grok-4": {"inputTokens": 100, "outputTokens": 20}}},
+                            },
+                        },
+                    },
+                    {
+                        "_meta": {"totalTokens": 200, "agentTimestampMs": (EPOCH + 60) * 1000},
+                        "params": {
+                            "sessionId": session_id,
+                            "_meta": {
+                                "agentTimestampMs": (EPOCH + 60) * 1000,
+                                "eventId": "bbbbbbbb-1111-4222-8333-444444444444-1",
+                            },
+                            "update": {
+                                "sessionUpdate": "turn_completed",
+                                "usage": {"modelUsage": {"grok-4": {"inputTokens": 60, "outputTokens": 20}}},
+                            },
+                        },
+                    },
+                )
+            ),
+            encoding="utf-8",
+        )
+
+        with Local(self.root / "probe.sqlite3.v2") as local:
+            state = ProbeState(str(self.root / "probe.sqlite3"))
+            self.addCleanup(state.close)
+
+            # 1. Initial scan before migration: only legacy exists.
+            v2_before = self.scan(v2=True, local=local)
+            self.assertEqual(v2_before.statuses["grok"], "ok")
+            self.assertEqual(local.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
+
+            v1_before = UsageScanner(
+                self.config, bytes(32), state.register_source, v2=False, state_directory=self.root
+            ).scan()
+            state.record_facts(v1_before.facts)
+            legacy_source_key = v1_before.sources[0].source_key
+            self.assertEqual(len(v1_before.facts), 2)
+
+            # 2. Session migrates to unified usage.json with realistic UUID / prefixed UUID turnIds.
+            self._write_grok_host_usage(
+                self.root,
+                session_id,
+                [
+                    {
+                        "turnId": "aaaaaaaa-1111-4222-8333-444444444444",
+                        "endedAt": "2030-01-01T12:00:00Z",
+                        "modelUsage": {"grok-4": {"inputTokens": 100, "outputTokens": 20}},
+                    },
+                    {
+                        "turnId": "turn-bbbbbbbb-1111-4222-8333-444444444444",
+                        "endedAt": "2030-01-01T12:01:00Z",
+                        "modelUsage": {"grok-4": {"inputTokens": 60, "outputTokens": 20}},
+                    },
+                ],
+            )
+
+            v2_after = self.scan(v2=True, local=local)
+            self.assertEqual(v2_after.statuses["grok"], "ok")
+            v2_events = [json.loads(row[0]) for row in local.db.execute("SELECT body FROM events")]
+            self.assertEqual(len(v2_events), 2)
+            self.assertEqual(sum(ev["in"] + ev["out"] for ev in v2_events), 200)
+
+            v1_after = UsageScanner(
+                self.config, bytes(32), state.register_source, v2=False, state_directory=self.root
+            ).scan()
+            state.record_facts(v1_after.facts)
+            ops = [json.loads(row[0]) for row in state.connection.execute("SELECT operation_json FROM operations")]
+            resets = [op for op in ops if op["op"] == "source_reset" and op["source_key"] == legacy_source_key]
+            self.assertEqual(len(resets), 1)
+            self.assertEqual(resets[0]["source_generation"], 2)
+            # Effective v1 facts after applying source_reset (generation >= min_gen per source_key):
+            min_gen = {op["source_key"]: op["source_generation"] for op in ops if op["op"] == "source_reset"}
+            effective_v1 = [
+                op for op in ops
+                if op["op"] == "usage_upsert" and op["source_generation"] >= min_gen.get(op["source_key"], 1)
+            ]
+            self.assertEqual(len(effective_v1), 2)
+            self.assertEqual(
+                sum(op["tokens"]["input"] + op["tokens"]["output"] + (op["tokens"]["total_only"] or 0) for op in effective_v1),
+                200,
+            )
+
+            # 3. Repeat scan is idempotent in both v2 and v1.
+            self.scan(v2=True, local=local)
+            v2_repeat = [json.loads(row[0]) for row in local.db.execute("SELECT body FROM events")]
+            self.assertEqual(len(v2_repeat), 2)
+            self.assertEqual(sum(ev["in"] + ev["out"] for ev in v2_repeat), 200)
+
+            v1_repeat = UsageScanner(
+                self.config, bytes(32), state.register_source, v2=False, state_directory=self.root
+            ).scan()
+            state.record_facts(v1_repeat.facts)
+            ops_repeat = [json.loads(row[0]) for row in state.connection.execute("SELECT operation_json FROM operations")]
+            resets_repeat = [op for op in ops_repeat if op["op"] == "source_reset" and op["source_key"] == legacy_source_key]
+            self.assertEqual(len(resets_repeat), 1)
+            self.assertEqual(resets_repeat[0]["source_generation"], 2)
+
+    def test_grok_unified_corrupt_or_truncated_does_not_emit_v1_source_reset(self):
+        usage_path = self._write_grok_host_usage(
+            self.root,
+            "session-stable",
+            [
+                {
+                    "turnId": "turn-1",
+                    "endedAt": "2030-01-01T12:00:00Z",
+                    "modelUsage": {"grok-4": {"inputTokens": 100, "outputTokens": 20}},
+                }
+            ],
+        )
+        state = ProbeState(str(self.root / "probe.sqlite3"))
+        self.addCleanup(state.close)
+
+        first = UsageScanner(
+            self.config, bytes(32), state.register_source, v2=False, state_directory=self.root
+        ).scan()
+        state.record_facts(first.facts)
+        self.assertEqual(first.statuses["grok"], "ok")
+        self.assertEqual(len(first.facts), 1)
+
+        # Truncate in place (size shrinks).
+        usage_path.write_text('{"sessionId":"session-stable"', encoding="utf-8")
+        truncated = UsageScanner(
+            self.config, bytes(32), state.register_source, v2=False, state_directory=self.root
+        ).scan()
+        self.assertEqual(truncated.statuses["grok"], "error")
+        self.assertEqual(truncated.incomplete_sources["grok"], 1)
+        ops = [json.loads(row[0]) for row in state.connection.execute("SELECT operation_json FROM operations")]
+        self.assertFalse(any(op["op"] == "source_reset" for op in ops))
+        self.assertEqual(len(ops), 1)
+        self.assertEqual(
+            state.connection.execute("SELECT generation FROM sources").fetchone()[0], 1
+        )
+
+        # Atomic replacement with bad content (new inode).
+        tmp = usage_path.with_name("usage.json.tmp")
+        tmp.write_text('{"sessionId":"wrong-session","turns":[]}', encoding="utf-8")
+        os.replace(tmp, usage_path)
+        replaced = UsageScanner(
+            self.config, bytes(32), state.register_source, v2=False, state_directory=self.root
+        ).scan()
+        self.assertEqual(replaced.statuses["grok"], "error")
+        self.assertEqual(replaced.incomplete_sources["grok"], 1)
+        ops_after = [json.loads(row[0]) for row in state.connection.execute("SELECT operation_json FROM operations")]
+        self.assertFalse(any(op["op"] == "source_reset" for op in ops_after))
+        self.assertEqual(len(ops_after), 1)
+        self.assertEqual(
+            state.connection.execute("SELECT generation FROM sources").fetchone()[0], 1
+        )
+
+    def test_grok_unified_rejects_path_like_and_invalid_model_keys(self):
+        self._write_grok_host_usage(
+            self.root,
+            "session-bad-models",
+            [
+                {
+                    "turnId": "turn-1",
+                    "endedAt": "2030-01-01T12:00:00Z",
+                    "modelUsage": {
+                        "/home/example/private-repo": {"inputTokens": 100, "outputTokens": 20},
+                        "home/example/private-repo": {"inputTokens": 100, "outputTokens": 20},
+                        "../etc/passwd": {"inputTokens": 100, "outputTokens": 20},
+                        "grok 4": {"inputTokens": 100, "outputTokens": 20},
+                        "grok-4": {"inputTokens": 50, "outputTokens": 10},
+                    },
+                },
+                {
+                    "turnId": "turn-2",
+                    "endedAt": "2030-01-01T12:01:00Z",
+                    "primaryModelId": "/Users/example/secret",
+                    "inputTokens": 70,
+                    "outputTokens": 30,
+                },
+            ],
+        )
+        v1 = self.scan(v2=False)
+        with Local(self.root / "probe.sqlite3.v2") as local:
+            v2 = self.scan(v2=True, local=local)
+            v2_events = [json.loads(row[0]) for row in local.db.execute("SELECT body FROM events")]
+
+        for res in (v1, v2):
+            self.assertEqual(res.statuses["grok"], "error")
+            self.assertEqual(res.incomplete_sources["grok"], 1)
+            self.assertEqual([fact.model for fact in res.facts if fact.tool == "grok"], ["grok-4"])
+        self.assertEqual([ev["m"] for ev in v2_events], ["grok-4"])
+        for serialized in (
+            canonical_json([fact.operation() for fact in v1.facts]).decode(),
+            canonical_json(v2_events).decode(),
+        ):
+            self.assertNotIn("private-repo", serialized)
+            self.assertNotIn("passwd", serialized)
+            self.assertNotIn("secret", serialized)
+
+    def test_grok_corrupt_unified_file_does_not_exclude_legacy_session(self):
+        session_id = "session-corrupt-new"
+        legacy = self.root / ".grok/sessions" / session_id / "updates.jsonl"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text(
+            json.dumps({
+                "_meta": {"totalTokens": 90, "agentTimestampMs": EPOCH * 1000},
+                "params": {
+                    "sessionId": session_id,
+                    "_meta": {"agentTimestampMs": EPOCH * 1000, "eventId": "ev-legacy-1"},
+                    "update": {
+                        "sessionUpdate": "turn_completed",
+                        "usage": {"modelUsage": {"grok-4": {"inputTokens": 70, "outputTokens": 20}}},
+                    },
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        corrupt_unified = self.root / ".grok/agent-host/sessions" / session_id / "usage.json"
+        corrupt_unified.parent.mkdir(parents=True, exist_ok=True)
+        corrupt_unified.write_text("{corrupt-json", encoding="utf-8")
+
+        v2 = self.scan(v2=True)
+        self.assertEqual(v2.statuses["grok"], "error")
+        self.assertEqual(v2.incomplete_sources["grok"], 1)
+        grok_v2 = [fact for fact in v2.facts if fact.tool == "grok"]
+        self.assertEqual(len(grok_v2), 1)
+        self.assertEqual((grok_v2[0].input_tokens, grok_v2[0].output_tokens), (70, 20))
+
+        v1 = self.scan(v2=False)
+        self.assertEqual(v1.statuses["grok"], "error")
+        self.assertEqual(v1.incomplete_sources["grok"], 1)
+        grok_v1 = [fact for fact in v1.facts if fact.tool == "grok"]
+        self.assertEqual(len(grok_v1), 1)
+        self.assertEqual(grok_v1[0].total_only_tokens, 90)
+
+    def test_grok_unified_rejects_symlink_root_string_numbers_and_64mib_cap(self):
+        from vibebar_probe.scanner import MAX_GROK_HOST_USAGE_BYTES
+
+        self.assertEqual(MAX_GROK_HOST_USAGE_BYTES, 64 * 1024 * 1024)
+
+        # 1. Symlinked sessions root must be rejected.
+        outside = self.root / "outside-sessions"
+        (outside / "session-sym").mkdir(parents=True)
+        (outside / "session-sym/usage.json").write_text(
+            json.dumps({
+                "sessionId": "session-sym",
+                "turns": [{"turnId": "t1", "endedAt": "2030-01-01T12:00:00Z",
+                           "modelUsage": {"grok-4": {"inputTokens": 10, "outputTokens": 5}}}],
+            }),
+            encoding="utf-8",
+        )
+        host_parent = self.root / ".grok/agent-host"
+        host_parent.mkdir(parents=True)
+        (host_parent / "sessions").symlink_to(outside)
+        symlink_res = self.scan(v2=True)
+        self.assertEqual(symlink_res.statuses["grok"], "absent")
+        self.assertEqual([f for f in symlink_res.facts if f.tool == "grok"], [])
+        (host_parent / "sessions").unlink()
+
+        # 2. String-encoded numbers must be ignored (matching Mac anyInt).
+        self._write_grok_host_usage(
+            self.root,
+            "session-strings",
+            [
+                {
+                    "turnId": "turn-strings-only",
+                    "endedAt": "2030-01-01T12:00:00Z",
+                    "modelUsage": {"grok-4": {"inputTokens": "500", "outputTokens": "100", "modelCalls": "5"}},
+                },
+                {
+                    "turnId": "turn-mixed",
+                    "endedAt": "2030-01-01T12:01:00Z",
+                    "modelUsage": {"grok-4": {"inputTokens": "500", "outputTokens": 12, "modelCalls": "5"}},
+                },
+            ],
+        )
+        str_res = self.scan(v2=True)
+        self.assertEqual(str_res.statuses["grok"], "ok")
+        grok_facts = [f for f in str_res.facts if f.tool == "grok"]
+        self.assertEqual(len(grok_facts), 1)
+        self.assertEqual((grok_facts[0].input_tokens, grok_facts[0].output_tokens, grok_facts[0].service_tier), (0, 12, None))
+
+        # 3. File exceeding 64 MiB cap is rejected as incomplete.
+        oversized = self.root / ".grok/agent-host/sessions/session-huge/usage.json"
+        oversized.parent.mkdir(parents=True, exist_ok=True)
+        with oversized.open("wb") as handle:
+            handle.truncate(64 * 1024 * 1024 + 1)
+        huge_res = self.scan(v2=True)
+        self.assertEqual(huge_res.statuses["grok"], "error")
+        self.assertEqual(huge_res.incomplete_sources["grok"], 1)
+
+    def test_grok_cross_format_ownership_and_linux_first_seen_stability(self):
+        # Part A: Legacy older session owns a shared turn over a newer unified session.
+        legacy = self.root / ".grok/sessions/legacy-older/updates.jsonl"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text(
+            json.dumps({
+                "params": {
+                    "sessionId": "legacy-older",
+                    "_meta": {"agentTimestampMs": EPOCH * 1000, "eventId": "turn-cross"},
+                    "update": {
+                        "sessionUpdate": "turn_completed",
+                        "usage": {"modelUsage": {"grok-4": {"inputTokens": 111, "outputTokens": 11}}},
+                    },
+                }
+            }) + "\n",
+            encoding="utf-8",
+        )
+        unified = self._write_grok_host_usage(
+            self.root,
+            "unified-newer",
+            [
+                {
+                    "turnId": "turn-cross",
+                    "endedAt": "2030-01-01T12:00:00Z",
+                    "modelUsage": {"grok-4": {"inputTokens": 222, "outputTokens": 22}},
+                }
+            ],
+        )
+        os.utime(legacy, (EPOCH, EPOCH))
+        os.utime(unified, (EPOCH + 120, EPOCH + 120))
+
+        with patch("vibebar_probe.scanner._file_birthtime", return_value=None):
+            cross = self.scan(v2=True)
+        grok_cross = [f for f in cross.facts if f.tool == "grok"]
+        self.assertEqual(len(grok_cross), 1)
+        # Legacy-older (111/11) wins over unified-newer (222/22).
+        self.assertEqual((grok_cross[0].input_tokens, grok_cross[0].output_tokens), (111, 11))
+
+        # Part B: On Linux without st_birthtime, updating original's mtime past copy's mtime
+        # must not flip ownership of a shared turn on subsequent scans.
+        state_dir = self.root / "probe-state"
+        state_dir.mkdir()
+        original = self._write_grok_host_usage(
+            self.root,
+            "z-original",
+            [
+                {
+                    "turnId": "turn-flip",
+                    "endedAt": "2030-01-01T12:00:00Z",
+                    "modelUsage": {"grok-4": {"inputTokens": 333, "outputTokens": 33}},
+                }
+            ],
+        )
+        copy = self._write_grok_host_usage(
+            self.root,
+            "a-copy",
+            [
+                {
+                    "turnId": "turn-flip",
+                    "endedAt": "2030-01-01T12:00:00Z",
+                    "modelUsage": {"grok-4": {"inputTokens": 444, "outputTokens": 44}},
+                }
+            ],
+        )
+        os.utime(original, (EPOCH, EPOCH))
+        os.utime(copy, (EPOCH + 60, EPOCH + 60))
+
+        with patch("vibebar_probe.scanner._file_birthtime", return_value=None):
+            first = UsageScanner(
+                self.config, bytes(32), lambda _: 1, v2=True, state_directory=state_dir
+            ).scan()
+            first_flip = [f for f in first.facts if f.input_tokens in (333, 444)]
+            self.assertEqual([(f.input_tokens, f.output_tokens) for f in first_flip], [(333, 33)])
+
+            # Original continues to be used -> mtime jumps ahead of copy's mtime.
+            os.utime(original, (EPOCH + 300, EPOCH + 300))
+
+            second = UsageScanner(
+                self.config, bytes(32), lambda _: 1, v2=True, state_directory=state_dir
+            ).scan()
+            second_flip = [f for f in second.facts if f.input_tokens in (333, 444)]
+            self.assertEqual([(f.input_tokens, f.output_tokens) for f in second_flip], [(333, 33)])

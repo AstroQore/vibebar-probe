@@ -54,3 +54,54 @@ legacy_warning="$(bash -c "$warn_function"$'\n''warn_legacy_rollback "$1"' _ 0.2
 [[ "$legacy_warning" == *"After v2 cutover"* ]]
 current_warning="$(bash -c "$warn_function"$'\n''warn_legacy_rollback "$1"' _ 0.3.0 2>&1)"
 [[ -z "$current_warning" ]]
+
+observed_function="$(sed -n '/^migrate_observed_home_dropin() {/,/^}/p' "$root/scripts/update.sh")"
+[[ -n "$observed_function" ]]
+
+observed_dropin="$temporary/10-observed-home.conf"
+cat > "$observed_dropin" <<'EOF'
+[Service]
+BindReadOnlyPaths=-/home/example/.codex/sessions
+BindReadOnlyPaths=-/home/example/.codex/archived_sessions
+BindReadOnlyPaths=-/home/example/.claude/projects
+BindReadOnlyPaths=-/home/example/.config/claude/projects
+BindReadOnlyPaths=-/home/example/.gemini/antigravity/conversations
+BindReadOnlyPaths=-/home/example/.gemini/antigravity-cli/conversations
+BindReadOnlyPaths=-/home/example/.gemini/antigravity-ide/conversations
+BindReadOnlyPaths=-/home/example/.grok/sessions
+EOF
+bash -c "set -euo pipefail"$'\n'"$observed_function"$'\n''migrate_observed_home_dropin "$1"' _ "$observed_dropin"
+grep -Fxq 'BindReadOnlyPaths=-/home/example/.grok/agent-host/sessions' "$observed_dropin"
+
+# Second run is idempotent and does not duplicate the mount.
+cp "$observed_dropin" "$observed_dropin.after"
+bash -c "set -euo pipefail"$'\n'"$observed_function"$'\n''migrate_observed_home_dropin "$1"' _ "$observed_dropin"
+cmp "$observed_dropin.after" "$observed_dropin"
+[[ "$(grep -Fxc 'BindReadOnlyPaths=-/home/example/.grok/agent-host/sessions' "$observed_dropin")" -eq 1 ]]
+
+# Unrecognized custom drop-in is refused without rewriting.
+custom_observed="$temporary/custom-observed-home.conf"
+cat > "$custom_observed" <<'EOF'
+[Service]
+BindReadOnlyPaths=-/srv/custom/location
+EOF
+cp "$custom_observed" "$custom_observed.before"
+if bash -c "set -euo pipefail"$'\n'"$observed_function"$'\n''migrate_observed_home_dropin "$1"' _ "$custom_observed"; then
+  echo "unrecognized observed-home drop-in was accepted" >&2
+  exit 1
+fi
+cmp "$custom_observed.before" "$custom_observed"
+
+# Mixed home prefixes are refused without rewriting.
+mixed_observed="$temporary/mixed-observed-home.conf"
+cat > "$mixed_observed" <<'EOF'
+[Service]
+BindReadOnlyPaths=-/home/alice/.grok/sessions
+BindReadOnlyPaths=-/home/bob/.codex/sessions
+EOF
+cp "$mixed_observed" "$mixed_observed.before"
+if bash -c "set -euo pipefail"$'\n'"$observed_function"$'\n''migrate_observed_home_dropin "$1"' _ "$mixed_observed"; then
+  echo "mixed observed-home drop-in was accepted" >&2
+  exit 1
+fi
+cmp "$mixed_observed.before" "$mixed_observed"

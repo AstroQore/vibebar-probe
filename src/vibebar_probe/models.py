@@ -104,6 +104,7 @@ class SourceObservation:
     size: int
     complete: bool = True
     duplicate_digest: str | None = None
+    retires: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

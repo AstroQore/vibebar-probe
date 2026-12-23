@@ -65,6 +65,83 @@ warn_legacy_rollback() {
       ;;
   esac
 }
+migrate_observed_home_dropin() {
+  local dropin="$1"
+  [[ -f "$dropin" ]] || return 0
+
+  local observe_home=""
+  local has_target=false
+  local saw_section=false
+  local line path prefix rest
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ""|\#*)
+        continue
+        ;;
+      "[Service]")
+        saw_section=true
+        continue
+        ;;
+      BindReadOnlyPaths=*)
+        [[ "$saw_section" == true ]] || {
+          echo "unrecognized observed-home drop-in; refusing to rewrite $dropin" >&2
+          return 1
+        }
+        path="${line#BindReadOnlyPaths=}"
+        path="${path#-}"
+        prefix=""
+        for rest in \
+          /.codex/sessions \
+          /.codex/archived_sessions \
+          /.claude/projects \
+          /.config/claude/projects \
+          /.gemini/antigravity/conversations \
+          /.gemini/antigravity-cli/conversations \
+          /.gemini/antigravity-ide/conversations \
+          /.grok/sessions \
+          /.grok/agent-host/sessions; do
+          if [[ "$path" == *"$rest" ]]; then
+            prefix="${path%"$rest"}"
+            if [[ "$rest" == "/.grok/agent-host/sessions" ]]; then
+              has_target=true
+            fi
+            break
+          fi
+        done
+        if [[ -z "$prefix" || ! "$prefix" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+          echo "unrecognized observed-home drop-in; refusing to rewrite $dropin" >&2
+          return 1
+        fi
+        if [[ -n "$observe_home" && "$observe_home" != "$prefix" ]]; then
+          echo "unrecognized observed-home drop-in; refusing to rewrite $dropin" >&2
+          return 1
+        fi
+        observe_home="$prefix"
+        ;;
+      *)
+        echo "unrecognized observed-home drop-in; refusing to rewrite $dropin" >&2
+        return 1
+        ;;
+    esac
+  done < "$dropin"
+
+  if [[ -z "$observe_home" ]]; then
+    echo "unrecognized observed-home drop-in; refusing to rewrite $dropin" >&2
+    return 1
+  fi
+  if [[ "$has_target" == true ]]; then
+    return 0
+  fi
+
+  local temporary
+  temporary="$(mktemp)"
+  awk '{print}' "$dropin" > "$temporary"
+  printf 'BindReadOnlyPaths=-%s/.grok/agent-host/sessions\n' "$observe_home" >> "$temporary"
+  install -m 0644 "$temporary" "$dropin"
+  rm -f "$temporary"
+  echo "Updated observed-home drop-in: $dropin"
+}
 warn_legacy_rollback "$version"
 expected="$(awk '$2 == "vibebar-probe" { print $1 }' "$checksums")"
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid SHA256SUMS" >&2; exit 1; }
@@ -123,8 +200,12 @@ had_default_unit=false
 had_template_unit=false
 default_runtime=/etc/systemd/system/vibebar-probe.service.d/runtime.conf
 template_runtime=/etc/systemd/system/vibebar-probe@.service.d/runtime.conf
+default_observed=/etc/systemd/system/vibebar-probe.service.d/10-observed-home.conf
+template_observed=/etc/systemd/system/vibebar-probe@.service.d/10-observed-home.conf
 had_default_runtime=false
 had_template_runtime=false
+had_default_observed=false
+had_template_observed=false
 if [[ -f /etc/systemd/system/vibebar-probe.service ]]; then
   cp -p /etc/systemd/system/vibebar-probe.service "$unit_backup/"
   had_default_unit=true
@@ -140,6 +221,14 @@ fi
 if [[ -f "$template_runtime" ]]; then
   cp -p "$template_runtime" "$unit_backup/template-runtime.conf"
   had_template_runtime=true
+fi
+if [[ -f "$default_observed" ]]; then
+  cp -p "$default_observed" "$unit_backup/default-observed-home.conf"
+  had_default_observed=true
+fi
+if [[ -f "$template_observed" ]]; then
+  cp -p "$template_observed" "$unit_backup/template-observed-home.conf"
+  had_template_observed=true
 fi
 restore_unit_files() {
   if [[ "$had_default_unit" == true ]]; then
@@ -157,6 +246,12 @@ restore_unit_files() {
   fi
   if [[ "$had_template_runtime" == true ]]; then
     cp -p "$unit_backup/template-runtime.conf" "$template_runtime"
+  fi
+  if [[ "$had_default_observed" == true ]]; then
+    cp -p "$unit_backup/default-observed-home.conf" "$default_observed"
+  fi
+  if [[ "$had_template_observed" == true ]]; then
+    cp -p "$unit_backup/template-observed-home.conf" "$template_observed"
   fi
   systemctl daemon-reload
 }
@@ -178,6 +273,8 @@ if ! install -m 0644 "$bundle_dir/systemd/vibebar-probe.service" \
         "$default_runtime" "/usr/bin/python3 -m vibebar_probe.cli run" \
    || ! "$bundle_dir/migrate-legacy-dropin.sh" \
         "$template_runtime" "/usr/bin/python3 -m vibebar_probe.cli --profile %i run" \
+   || ! migrate_observed_home_dropin "$default_observed" \
+   || ! migrate_observed_home_dropin "$template_observed" \
    || ! systemctl daemon-reload; then
   restore_unit_files || true
   for unit in "${active_units[@]}"; do systemctl start "$unit" || true; done
