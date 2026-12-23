@@ -135,11 +135,14 @@ migrate_observed_home_dropin() {
   fi
 
   local temporary
-  temporary="$(mktemp)"
-  awk '{print}' "$dropin" > "$temporary"
-  printf 'BindReadOnlyPaths=-%s/.grok/agent-host/sessions\n' "$observe_home" >> "$temporary"
-  install -m 0644 "$temporary" "$dropin"
-  rm -f "$temporary"
+  temporary="$(mktemp)" || return 1
+  if ! awk '{print}' "$dropin" > "$temporary" \
+     || ! printf 'BindReadOnlyPaths=-%s/.grok/agent-host/sessions\n' "$observe_home" >> "$temporary" \
+     || ! install -m 0644 "$temporary" "$dropin"; then
+    rm -f "$temporary"
+    return 1
+  fi
+  rm -f "$temporary" || true
   echo "Updated observed-home drop-in: $dropin"
 }
 warn_legacy_rollback "$version"

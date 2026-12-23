@@ -26,8 +26,8 @@ from urllib.parse import quote
 
 from .canonical import b64url, timestamp
 from .config import ProbeConfig
-from .models import ScanResult, SourceObservation, UsageFact
-from .v2.payloads import IDENTITIES
+from .models import MAX_SAFE_INTEGER, ScanResult, SourceObservation, UsageFact
+from .v2.payloads import IDENTITIES, event as v2_event, utc_hour
 from .v2.usage import usage_id
 
 
@@ -45,8 +45,10 @@ JSON_ATOM = re.compile(rb'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|t
 GROK_METADATA_BYTES = 1024 * 1024
 MAX_GROK_HOST_USAGE_BYTES = 64 * 1024 * 1024
 MAX_GROK_MODEL_LEN = 128
-_GROK_MODEL_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._:-]*"
-GROK_MODEL_ID_RE = re.compile(rf"^(?:{_GROK_MODEL_SEGMENT})(?:/{_GROK_MODEL_SEGMENT})?$")
+GROK_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+GROK_MODEL_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 GROK_OWNERSHIP_MAX_BYTES = 2 * 1024 * 1024
 GROK_OWNERSHIP_MAX_ENTRIES = 16384
 
@@ -125,14 +127,23 @@ def _numeric_int(value: object) -> int:
     return 0
 
 
-def _valid_grok_model(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and 1 <= len(value) <= MAX_GROK_MODEL_LEN
-        and value.isascii()
-        and ".." not in value
-        and GROK_MODEL_ID_RE.fullmatch(value) is not None
-    )
+def _valid_grok_model(
+    value: object, *, session_id: str | None = None, turn_id: str | None = None
+) -> bool:
+    if (
+        not isinstance(value, str)
+        or not (1 <= len(value) <= MAX_GROK_MODEL_LEN)
+        or not value.isascii()
+        or ".." in value
+        or GROK_MODEL_ID_RE.fullmatch(value) is None
+        or GROK_MODEL_UUID_RE.fullmatch(value) is not None
+    ):
+        return False
+    if session_id is not None and value == session_id:
+        return False
+    if turn_id is not None and value == turn_id:
+        return False
+    return True
 
 
 def _file_birthtime(info: os.stat_result) -> float | None:
@@ -1434,7 +1445,11 @@ class UsageScanner:
                 else:
                     items = [(primary, turn)]
             for model, counts in items:
-                if not _valid_grok_model(model) or not isinstance(counts, dict) or not self._valid_event_text(turn_id, model):
+                if (
+                    not _valid_grok_model(model, session_id=session, turn_id=turn_id)
+                    or not isinstance(counts, dict)
+                    or not self._valid_event_text(turn_id, model)
+                ):
                     self.skipped_events += 1
                     complete = False
                     continue
@@ -1444,6 +1459,15 @@ class UsageScanner:
                 output = _numeric_int(counts.get("outputTokens"))
                 if not (prompt or output):
                     continue
+                input_tokens = prompt - cache_read - cache_write
+                if (
+                    input_tokens > MAX_SAFE_INTEGER
+                    or output > MAX_SAFE_INTEGER
+                    or cache_read > MAX_SAFE_INTEGER
+                    or cache_write > MAX_SAFE_INTEGER
+                    or input_tokens + output + cache_read + cache_write > MAX_SAFE_INTEGER
+                ):
+                    raise ParserError("Grok host usage token count out of range")
                 raw_calls = counts.get("modelCalls")
                 calls = _numeric_int(raw_calls) if raw_calls is not None else turn_calls
                 parsed_rows.append(
@@ -1451,7 +1475,7 @@ class UsageScanner:
                         "turn_id": turn_id,
                         "occurred": occurred,
                         "model": model,
-                        "input_tokens": prompt - cache_read - cache_write,
+                        "input_tokens": input_tokens,
                         "output_tokens": output,
                         "cache_read_tokens": cache_read,
                         "cache_creation_tokens": cache_write,
@@ -1565,6 +1589,42 @@ class UsageScanner:
             )
         return facts, source, int(read.incomplete)
 
+    def _has_registered_v1_source(self, source_key: str) -> bool:
+        has_source = getattr(getattr(self.generation, "__self__", None), "has_source", None)
+        return bool(has_source(source_key)) if callable(has_source) else False
+
+    def _is_retired_v2_source(self, source_key: str) -> bool:
+        is_retired = getattr(getattr(self.generation, "__self__", None), "is_retired", None)
+        return bool(is_retired(source_key)) if callable(is_retired) else False
+
+    def _validate_grok_host_rows(self, session: str, rows: list[dict[str, Any]], observed: str) -> None:
+        dummy_key = "0" * 32
+        for row in rows:
+            turn_id = row["turn_id"]
+            model = row["model"]
+            fact = UsageFact(
+                dummy_key,
+                1,
+                opaque_key(self.secret, "grok-turn", turn_id, model),
+                "grok",
+                row["occurred"],
+                observed,
+                model,
+                input_tokens=row["input_tokens"],
+                output_tokens=row["output_tokens"],
+                cache_read_tokens=row["cache_read_tokens"],
+                cache_creation_tokens=row["cache_creation_tokens"],
+                request_count=1,
+                service_tier=row["service_tier"],
+                accounting="exact",
+                portable_id=self._native_id("grokBuild", event_id=turn_id, model=model),
+                session_pseudonym=opaque_key(self.secret, "session", "grok", session),
+                request_status="succeeded",
+            )
+            if self.v2:
+                ev = v2_event(fact)
+                utc_hour(ev["t"])
+
     def _scan_grok(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
         unified = self._grok_host_usage_files()
         root = self.home / ".grok/sessions"
@@ -1584,35 +1644,61 @@ class UsageScanner:
                 )
             )
 
+        legacy_sessions_on_disk: set[str] = set()
+        for path in all_legacy:
+            legacy_key = opaque_key(self.secret, "source", "grok", str(path.resolve()))
+            if self.v2 and self._is_retired_v2_source(legacy_key):
+                continue
+            legacy_sessions_on_disk.add(path.parent.name)
+
         incomplete = 0
         parsed_unified: dict[Path, tuple[str, list[dict[str, Any]], bool]] = {}
         migrated: set[str] = set()
         for path in unified:
+            if not self.v2:
+                sid_hint = path.parent.name
+                if any(
+                    self._has_registered_v1_source(
+                        opaque_key(self.secret, "source", "grok", str((root / sid_hint / filename).resolve()))
+                    )
+                    for filename in ("updates.jsonl", "events.jsonl")
+                ):
+                    # Frozen v1 keeps legacy-registered sessions on their legacy source.
+                    continue
             try:
                 session, rows, file_complete = self._parse_grok_host_usage_raw(path)
+                self._validate_grok_host_rows(session, rows, observed)
             except (ParserError, OSError, OverflowError, ValueError) as exc:
-                try:
-                    self._registered("grok", path, complete=False)
-                except OSError:
-                    pass
                 incomplete += 1
                 logger.warning("skipping unreadable Grok host usage file (%s)", type(exc).__name__)
                 continue
-            parsed_unified[path] = (session, rows, file_complete)
-            migrated.add(session)
+            if file_complete and rows:
+                migrated.add(session)
+                parsed_unified[path] = (session, rows, file_complete)
+            elif session in legacy_sessions_on_disk:
+                # Empty or incomplete unified file must not exclude an active legacy session.
+                if not file_complete:
+                    incomplete += 1
+            else:
+                parsed_unified[path] = (session, rows, file_complete)
 
         retired_by_session: dict[str, set[str]] = defaultdict(set)
         active_legacy: list[Path] = []
         for path in all_legacy:
             sid = path.parent.name
+            legacy_key = opaque_key(self.secret, "source", "grok", str(path.resolve()))
+            if self.v2 and self._is_retired_v2_source(legacy_key):
+                continue
             if sid in migrated:
-                retired_by_session[sid].add(opaque_key(self.secret, "source", "grok", str(path.resolve())))
+                if self.v2:
+                    retired_by_session[sid].add(legacy_key)
             else:
                 active_legacy.append(path)
-        for sid in migrated:
-            for filename in ("updates.jsonl", "events.jsonl"):
-                candidate = root / sid / filename
-                retired_by_session[sid].add(opaque_key(self.secret, "source", "grok", str(candidate.resolve())))
+        if self.v2:
+            for sid in migrated:
+                for filename in ("updates.jsonl", "events.jsonl"):
+                    candidate = root / sid / filename
+                    retired_by_session[sid].add(opaque_key(self.secret, "source", "grok", str(candidate.resolve())))
 
         first_seen = self._load_grok_first_seen()
         dirty = [False]
@@ -1629,7 +1715,7 @@ class UsageScanner:
         for path in ordered_files:
             if path in parsed_unified:
                 session, rows, file_complete = parsed_unified[path]
-                retires = tuple(sorted(retired_by_session.get(session, ()))) if file_complete else ()
+                retires = tuple(sorted(retired_by_session.get(session, ()))) if (self.v2 and file_complete and rows) else ()
                 try:
                     source, generation = self._registered("grok", path, complete=file_complete, retires=retires)
                 except OSError:

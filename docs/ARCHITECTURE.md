@@ -45,6 +45,17 @@ keeps pending commits for later retry.
 | AntiGravity | Allowlisted `.gemini` conversation databases | Read-only metadata, with anonymous event IDs |
 | Grok Build | `.grok/sessions` and `.grok/agent-host/sessions` | Native per-model turn usage where available |
 
+For Grok Build, matching Vibe Bar on macOS, a unified
+`.grok/agent-host/sessions/<session-id>/usage.json` file that parses completely
+with at least one valid turn is treated as a whole-session replacement for the
+same session ID under `.grok/sessions/`. Because the unified file's `turns`
+list is assumed to be complete, once a session migrates and its legacy source
+is retired in v2, any turns later appended to that same session by the legacy
+Grok CLI will not be collected (and if the unified file later disappears or is
+corrupted, the legacy source remains retired rather than being re-ingested). In
+frozen v1, sessions already registered under a legacy source stay on that
+legacy source without switching to the unified file.
+
 The transport contains counted token components and model metadata. The
 probe sets `project` to null, uses keyed session pseudonyms, and hashes
 protocol-defined native identity fields into portable event IDs where

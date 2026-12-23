@@ -105,3 +105,30 @@ if bash -c "set -euo pipefail"$'\n'"$observed_function"$'\n''migrate_observed_ho
   exit 1
 fi
 cmp "$mixed_observed.before" "$mixed_observed"
+
+# Injected install failure inside an `if !` call (where errexit is disabled)
+# must return non-zero, print no success message, and trigger rollback to backup.
+fail_observed="$temporary/fail-observed-home.conf"
+cat > "$fail_observed" <<'EOF'
+[Service]
+BindReadOnlyPaths=-/home/example/.grok/sessions
+EOF
+cp -p "$fail_observed" "$fail_observed.backup"
+fail_stdout="$temporary/fail.stdout"
+set +e
+bash -c "set -euo pipefail"$'\n'"$observed_function"$'\n''
+install() {
+  printf "# corrupted\n" > "$4"
+  return 1
+}
+if ! migrate_observed_home_dropin "$1"; then
+  cp -p "$2" "$1"
+  exit 42
+fi
+exit 0
+' _ "$fail_observed" "$fail_observed.backup" > "$fail_stdout" 2>&1
+fail_rc=$?
+set -e
+[[ "$fail_rc" -eq 42 ]]
+cmp "$fail_observed.backup" "$fail_observed"
+! grep -Fq 'Updated observed-home drop-in:' "$fail_stdout"

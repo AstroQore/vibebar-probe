@@ -96,6 +96,15 @@ class ProbeState:
         )
         self.connection.commit()
 
+    def has_source(self, source_key: str) -> bool:
+        return (
+            self.connection.execute(
+                "SELECT 1 FROM sources WHERE source_key = ? LIMIT 1",
+                (source_key,),
+            ).fetchone()
+            is not None
+        )
+
     def register_source(self, source: SourceObservation, observed_at: int | None = None) -> int | None:
         now = int(time.time()) if observed_at is None else observed_at
         row = self.connection.execute(
@@ -154,36 +163,6 @@ class ProbeState:
                 }
                 self._upsert_operation(
                     f"{'partial-source-reset' if accepted_partial else 'source-reset'}:{source.source_key}:{generation}", operation, now
-                )
-        if source.complete and source.retires:
-            retired_marker = f"retired:{source.source_key}"
-            for retired_key in source.retires:
-                if retired_key == source.source_key:
-                    continue
-                old_row = self.connection.execute(
-                    "SELECT tool, generation, file_identity FROM sources WHERE source_key = ?",
-                    (retired_key,),
-                ).fetchone()
-                if old_row is None or old_row["file_identity"] == retired_marker:
-                    continue
-                retired_generation = int(old_row["generation"]) + 1
-                self.connection.execute(
-                    """UPDATE sources
-                       SET generation = ?, file_identity = ?, size = 0, observed_at = ?
-                       WHERE source_key = ?""",
-                    (retired_generation, retired_marker, now, retired_key),
-                )
-                self._upsert_operation(
-                    f"source-reset:{retired_key}:{retired_generation}",
-                    {
-                        "op": "source_reset",
-                        "source_key": retired_key,
-                        "source_generation": retired_generation,
-                        "tool": old_row["tool"],
-                        "observed_at": timestamp(now),
-                        "parser_version": 1,
-                    },
-                    now,
                 )
         self.connection.commit()
         return generation

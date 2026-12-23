@@ -74,6 +74,9 @@ class Local:
             CREATE INDEX IF NOT EXISTS source_identity ON sources(identity);
             CREATE TABLE IF NOT EXISTS rollout_copies (source TEXT PRIMARY KEY, digest TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS locations (path_key TEXT PRIMARY KEY, source TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS retired_sources (
+                path_key TEXT PRIMARY KEY, replaced_by TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS event_sources (
                 event_key TEXT PRIMARY KEY, source TEXT NOT NULL, generation INTEGER NOT NULL
             );
@@ -126,6 +129,7 @@ class Local:
             {key: (identity, size, generation) for key, identity, size, generation
              in self.db.execute("SELECT key, identity, size, generation FROM sources")},
             dict(self.db.execute("SELECT path_key, source FROM locations")),
+            {row[0] for row in self.db.execute("SELECT path_key FROM retired_sources")},
         )
 
     def remember_usage_receipt(self, identifier, payload):
@@ -176,21 +180,14 @@ class Local:
         for source in sources:
             key = source.source_key
             path_key, generation, retired = plan.changes[(key, source.path)]
+            if plan.is_retired(path_key):
+                rejected.add(key)
+                continue
             if retired and not source.complete:
                 rejected.add(key)
                 continue
             for old in retired:
                 self.drop_source(old, None)
-            if source.complete and source.retires:
-                for retired_path_key in source.retires:
-                    old_key = plan.locations.get(retired_path_key, retired_path_key)
-                    for target_key in ({old_key, retired_path_key} - {key}):
-                        self.drop_source(target_key, None)
-                        self.db.execute("DELETE FROM sources WHERE key = ?", (target_key,))
-                        self.db.execute(
-                            "DELETE FROM locations WHERE source = ? OR path_key = ?",
-                            (target_key, retired_path_key),
-                        )
             self.db.execute("INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?)",
                             (key, source.file_identity, source.size, generation))
             self.db.execute("DELETE FROM locations WHERE source = ? AND path_key != ?", (key, path_key))
@@ -200,6 +197,21 @@ class Local:
             elif source.complete:
                 self.db.execute("DELETE FROM rollout_copies WHERE source = ?", (key,))
         return rejected
+
+    def _retire_sources(self, plan, owner_key, retires):
+        for retired_path_key in retires:
+            old_key = plan.locations.get(retired_path_key, retired_path_key)
+            for target_key in ({old_key, retired_path_key} - {owner_key}):
+                self.drop_source(target_key, None)
+                self.db.execute("DELETE FROM sources WHERE key = ?", (target_key,))
+                self.db.execute(
+                    "DELETE FROM locations WHERE source = ? OR path_key = ?",
+                    (target_key, retired_path_key),
+                )
+            self.db.execute(
+                "INSERT OR REPLACE INTO retired_sources VALUES (?, ?)",
+                (retired_path_key, owner_key),
+            )
 
     def drop_source(self, source, keep):
         for event_key, harness, hour in self.db.execute(
@@ -216,6 +228,8 @@ class Local:
         skipped = 0
         reconcile = {source.source_key: set() for source in sources
                      if source.complete and source.tool in ("codex", "grok", "claude")}
+        valid_counts = Counter()
+        invalid_sources = set()
         with self.db:
             rejected = self.apply_sources(plan, sources) if plan is not None else set()
             self.db.execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT harness, hour FROM events WHERE hour < ?",
@@ -235,7 +249,9 @@ class Local:
                     hour = utc_hour(value["t"])
                 except (ValueError, OverflowError, OSError):
                     skipped += 1
+                    invalid_sources.add(fact.source_key)
                     continue
+                valid_counts[fact.source_key] += 1
                 if hour < cutoff:
                     continue
                 if fact.source_key in reconcile:
@@ -253,8 +269,19 @@ class Local:
                     self.db.execute("INSERT OR IGNORE INTO dirty VALUES (?, ?)", previous[:2])
                 self.db.execute("INSERT OR IGNORE INTO dirty VALUES (?, ?)", row[:2])
                 self.db.execute("INSERT OR REPLACE INTO events VALUES (?, ?, ?, ?, ?)", (fact.event_key, *row))
+            if plan is not None:
+                for source in sources:
+                    if (
+                        source.complete
+                        and source.retires
+                        and source.source_key not in rejected
+                        and source.source_key not in invalid_sources
+                        and valid_counts[source.source_key] > 0
+                    ):
+                        self._retire_sources(plan, source.source_key, source.retires)
             for source, keep in reconcile.items():
-                self.drop_source(source, keep)
+                if source not in rejected and source not in invalid_sources:
+                    self.drop_source(source, keep)
         for harness, hour in self.db.execute("SELECT harness, hour FROM dirty").fetchall():
             with self.db:
                 existing = {row[0] for row in self.db.execute(
@@ -290,12 +317,16 @@ class Local:
 class SourcePlan:
     """Resolve file identity from a snapshot. Only successful parses are applied."""
 
-    def __init__(self, sources, locations):
+    def __init__(self, sources, locations, retired=()):
         self.sources = sources
         self.locations = locations
+        self.retired = set(retired)
         self.path_by_source = {key: path for path, key in locations.items()}
         self.by_identity = {data[0]: key for key, data in sorted(sources.items(), reverse=True)}
         self.changes = {}
+
+    def is_retired(self, path_key):
+        return path_key in self.retired
 
     def register(self, source):
         path_key = source.source_key
