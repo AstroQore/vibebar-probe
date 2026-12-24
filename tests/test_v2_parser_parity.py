@@ -1285,12 +1285,60 @@ class ParserParityTests(unittest.TestCase):
         self.assertEqual(ops[0]["op"], "usage_upsert")
         self.assertEqual((ops[0]["tokens"]["input"], ops[0]["tokens"]["output"]), (120, 30))
 
+    def test_v2_grok_session_retirement_survives_moved_legacy_and_unavailable_unified(self):
+        for unavailable, prior_ledger in product(("missing", "corrupt"), (False, True)):
+            with self.subTest(unavailable=unavailable, prior_ledger=prior_ledger):
+                session = f"moved-{unavailable}-{prior_ledger}"
+                home = self.root / session
+                config = SimpleNamespace(home_directory=str(home), codex_service_tier=None)
+                db = home / "probe.v2"
+
+                def scan(local):
+                    plan = local.source_plan()
+                    result = UsageScanner(config, bytes(32), plan.register, v2=True, state_directory=home).scan()
+                    local.ingest(result.facts, "", plan=plan, sources=result.sources)
+                    return result
+
+                legacy = self._write_grok_v1_legacy_turn(home, "example/" + session)
+                row = json.loads(legacy.read_text())
+                row["params"]["_meta"] = {"agentTimestampMs": EPOCH * 1000, "eventId": "old-" + session}
+                legacy.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                with Local(db) as local:
+                    self.assertEqual(len(scan(local).facts), 1)
+                    host = self._write_grok_host_usage(home, session, [{
+                        "turnId": session + "-new-turn", "endedAt": "2030-01-01T12:00:00Z",
+                        "modelUsage": {"grok-4": {"inputTokens": 13, "outputTokens": 4}},
+                    }])
+                    self.assertEqual(len(scan(local).facts), 1)
+                    if prior_ledger:
+                        local.db.execute("DROP TABLE IF EXISTS retired_grok_sessions")
+                moved = home / ".grok/sessions/archive" / session / legacy.name
+                moved.parent.mkdir(parents=True, exist_ok=True)
+                legacy.rename(moved)
+                if unavailable == "missing":
+                    host.unlink()
+                else:
+                    host.write_text("{corrupt", encoding="utf-8")
+
+                with Local(db) as local:
+                    with patch("vibebar_probe.scanner.logger.warning") as diagnosis:
+                        result = scan(local)
+                    self.assertFalse(result.facts)
+                    self.assertEqual(result.statuses["grok"], "error")
+                    self.assertIn("retired", repr(diagnosis.call_args_list))
+                    self.assertEqual([json.loads(row[0])["in"] for row in local.db.execute(
+                        "SELECT body FROM events"
+                    )], [13])
+                moved.unlink()
+                host.unlink(missing_ok=True)
+
     def test_v2_grok_retires_deleted_nested_source_from_the_ledger(self):
-        for pre_index in (False, True):
-            with self.subTest(pre_index=pre_index):
-                session = f"migrating-{pre_index}"
-                other_session = f"unrelated-{pre_index}"
-                home = self.root / str(pre_index)
+        cases = ((False, False, False), (True, True, False), (True, False, False), (True, False, True))
+        for pre_index, include_session, remove_directory in cases:
+            with self.subTest(pre_index=pre_index, include_session=include_session, remove_directory=remove_directory):
+                session = "migrating-session"
+                other_session = "unrelated-session"
+                home = self.root / f"{pre_index}-{include_session}-{remove_directory}"
                 db = home / "nested-retirement.v2"
                 config = SimpleNamespace(home_directory=str(home), codex_service_tier=None)
 
@@ -1315,7 +1363,7 @@ class ParserParityTests(unittest.TestCase):
                     path.write_text(json.dumps({"params": params}) + "\n", encoding="utf-8")
                     return path
 
-                legacy = legacy_turn(session, 100, include_session=pre_index)
+                legacy = legacy_turn(session, 100, include_session=include_session)
                 other = legacy_turn(other_session, 40, include_session=True)
                 legacy_key = _observation("grok", legacy, bytes(32)).source_key
                 with Local(db) as local:
@@ -1327,6 +1375,8 @@ class ParserParityTests(unittest.TestCase):
                 # rather than SourcePlan's replacement handling for a reused inode.
                 with legacy.open("rb"), other.open("rb"), Local(db) as local:
                     legacy.unlink()
+                    if remove_directory:
+                        legacy.parent.rmdir()
                     other.unlink()
                     host = self._write_grok_host_usage(home, session, [{
                         "turnId": session + "-new-turn",
@@ -1334,14 +1384,20 @@ class ParserParityTests(unittest.TestCase):
                         "modelUsage": {"grok-4": {"inputTokens": 100}},
                     }])
                     for _ in range(2):
-                        scan(local)
+                        if remove_directory:
+                            with self.assertLogs("vibebar_probe.v2.local", level="WARNING") as diagnosis:
+                                scan(local)
+                            self.assertIn("unresolved Grok v2 legacy source", diagnosis.output[0])
+                        else:
+                            scan(local)
                         self.assertCountEqual(
                             [json.loads(row[0])["in"] for row in local.db.execute("SELECT body FROM events")],
-                            [40, 100],
+                            [40, 100, 100] if remove_directory else [40, 100],
                         )
-                        self.assertIsNotNone(local.db.execute(
+                        retired = local.db.execute(
                             "SELECT 1 FROM retired_sources WHERE path_key = ?", (legacy_key,)
-                        ).fetchone())
+                        ).fetchone()
+                        self.assertEqual(retired is not None, not remove_directory)
                 host.unlink()
 
     def test_v2_grok_migration_validates_before_retiring_and_stays_retired(self):

@@ -458,7 +458,8 @@ def _usage_jsonl(path, markers, read, guard=None, *, tool=None, v2=True):
 
 
 def _regular_files(root: Path, name: str | None = None, suffix: str | None = None,
-                   on_error: Callable[[], None] | None = None) -> list[Path]:
+                   on_error: Callable[[], None] | None = None,
+                   on_directory: Callable[[Path], None] | None = None) -> list[Path]:
     def failed(_error):
         if on_error is not None:
             on_error()
@@ -475,6 +476,8 @@ def _regular_files(root: Path, name: str | None = None, suffix: str | None = Non
         directory = Path(directory)
         if len(directory.relative_to(root).parts) >= 31:
             children.clear()
+        if on_directory is not None:
+            on_directory(directory)
         for filename in filenames:
             if name is not None and filename != name or suffix and not filename.endswith(suffix):
                 continue
@@ -1832,7 +1835,19 @@ class UsageScanner:
         unified = self._grok_host_usage_files()
         root = self.home / ".grok/sessions"
         host_root = self.home / ".grok/agent-host/sessions"
-        legacy_updates = self._files("grok", root, name="updates.jsonl")
+        unified_sessions_on_disk = {path.parent.name for path in unified}
+        plan = getattr(self.generation, "__self__", None) if self.v2 else None
+        retired_sessions = getattr(plan, "retired_grok_sessions", set())
+        candidate_dirs: list[Path] = []
+
+        def remember_directory(directory: Path) -> None:
+            if directory.name in unified_sessions_on_disk:
+                candidate_dirs.append(directory)
+
+        legacy_updates = self._files(
+            "grok", root, name="updates.jsonl",
+            on_directory=remember_directory if plan is not None and unified else None,
+        )
         if self.v2:
             all_legacy = list(legacy_updates)
         else:
@@ -1852,10 +1867,12 @@ class UsageScanner:
         legacy_sessions_on_disk: set[str] = set()
         for path in all_legacy:
             legacy_key = opaque_key(self.secret, "source", "grok", str(path.resolve()))
-            if self.v2 and self._is_retired_v2_source(legacy_key):
+            if self.v2 and (
+                self._is_retired_v2_source(legacy_key)
+                or opaque_key(self.secret, "session", "grok", path.parent.name) in retired_sessions
+            ):
                 continue
             legacy_sessions_on_disk.add(path.parent.name)
-        unified_sessions_on_disk = {path.parent.name for path in unified}
 
         v1_session_kinds, legacy_reads = ({}, {}) if self.v2 else self._grok_v1_ownership(
             [*legacy_updates, *legacy_events], unified, root, host_root
@@ -1876,8 +1893,11 @@ class UsageScanner:
                 logger.warning("withholding unified Grok v1 usage: %s", reason)
         parsed_unified: dict[Path, tuple[str, list[dict[str, Any]], bool]] = {}
         migrated: set[str] = set()
+        failed_retired: set[str] = set()
+        available_sessions: set[str] = set()
         for path in unified:
             sid_hint = path.parent.name
+            session_key = opaque_key(self.secret, "session", "grok", sid_hint) if self.v2 else None
             decision = v1_session_kinds.get(sid_hint)
             if decision in reasons:
                 continue
@@ -1890,6 +1910,8 @@ class UsageScanner:
                 self._validate_grok_host_rows(session, rows, observed)
             except (ParserError, OSError, OverflowError, ValueError) as exc:
                 incomplete += 1
+                if session_key in retired_sessions:
+                    failed_retired.add(session_key)
                 logger.warning("skipping unreadable Grok host usage file (%s)", type(exc).__name__)
                 continue
             if not self.v2 and v1_session_kinds.get(session) == "unified":
@@ -1902,6 +1924,10 @@ class UsageScanner:
             if file_complete and rows:
                 migrated.add(session)
                 parsed_unified[path] = (session, rows, file_complete)
+                if session_key is not None:
+                    available_sessions.add(session_key)
+            elif session_key in retired_sessions:
+                continue
             elif session in legacy_sessions_on_disk:
                 # Empty or incomplete unified file must not exclude an active legacy session.
                 if not file_complete:
@@ -1909,12 +1935,23 @@ class UsageScanner:
             else:
                 parsed_unified[path] = (session, rows, file_complete)
 
+        unavailable_retired = retired_sessions - available_sessions
+        if unavailable_retired:
+            logger.warning(
+                "unified Grok usage unavailable for %d retired session(s); legacy usage stays retired",
+                len(unavailable_retired),
+            )
+            incomplete += len(unavailable_retired - failed_retired)
+
         retired_by_session: dict[str, set[str]] = defaultdict(set)
         active_legacy: list[Path] = []
         for path in all_legacy:
             sid = path.parent.name
             legacy_key = opaque_key(self.secret, "source", "grok", str(path.resolve()))
-            if self.v2 and self._is_retired_v2_source(legacy_key):
+            if self.v2 and (
+                self._is_retired_v2_source(legacy_key)
+                or opaque_key(self.secret, "session", "grok", sid) in retired_sessions
+            ):
                 continue
             if v1_session_kinds.get(sid) in ("conflict", "hold"):
                 continue
@@ -1932,6 +1969,19 @@ class UsageScanner:
                 for filename in ("updates.jsonl", "events.jsonl"):
                     candidate = root / sid / filename
                     retired_by_session[sid].add(opaque_key(self.secret, "source", "grok", str(candidate.resolve())))
+
+        if migrated and hasattr(plan, "grok_file_session"):
+            plan.grok_file_session = lambda identity, secret=self.secret: opaque_key(
+                secret, "session-file", "grok", identity
+            )
+            for directory in candidate_dirs:
+                if directory.name not in migrated:
+                    continue
+                # The directory can outlive updates.jsonl. Match the exact
+                # registered path key, including its nested parent components.
+                key = opaque_key(self.secret, "source", "grok", str(directory.resolve() / "updates.jsonl"))
+                if key in plan.locations:
+                    retired_by_session[directory.name].add(key)
 
         candidate_files = list(parsed_unified.keys()) + active_legacy
         ordered_files: list[Path] = []

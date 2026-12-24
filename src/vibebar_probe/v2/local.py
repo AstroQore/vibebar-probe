@@ -3,6 +3,7 @@
 from collections import Counter
 import fcntl
 import json
+import logging
 import tempfile
 import os
 import sqlite3
@@ -15,6 +16,9 @@ from . import wire
 from .payloads import HARNESSES, event, hour_records, utc_hour
 from ..profile import ensure_directory
 from ..models import UsageFact
+
+
+logger = logging.getLogger(__name__)
 
 
 def database_path(state):
@@ -82,6 +86,7 @@ class Local:
             CREATE TABLE IF NOT EXISTS retired_sources (
                 path_key TEXT PRIMARY KEY, replaced_by TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS retired_grok_sessions (session_key TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS event_sources (
                 event_key TEXT PRIMARY KEY, source TEXT NOT NULL, generation INTEGER NOT NULL
             );
@@ -114,6 +119,11 @@ class Local:
             CREATE TABLE IF NOT EXISTS pending (
                 collection TEXT PRIMARY KEY, raw BLOB NOT NULL, plaintext BLOB NOT NULL
             );
+            INSERT OR IGNORE INTO retired_grok_sessions
+            SELECT DISTINCT grok_source_sessions.session_key FROM retired_sources
+            JOIN locations ON locations.source = retired_sources.replaced_by
+            JOIN grok_source_sessions ON grok_source_sessions.path_key = locations.path_key
+            WHERE grok_source_sessions.legacy = 0;
         """)
 
     def __enter__(self):
@@ -135,6 +145,7 @@ class Local:
              in self.db.execute("SELECT key, identity, size, generation FROM sources")},
             dict(self.db.execute("SELECT path_key, source FROM locations")),
             {row[0] for row in self.db.execute("SELECT path_key FROM retired_sources")},
+            {row[0] for row in self.db.execute("SELECT session_key FROM retired_grok_sessions")},
         )
 
     def remember_usage_receipt(self, identifier, payload):
@@ -214,28 +225,34 @@ class Local:
                 self.db.execute("DELETE FROM rollout_copies WHERE source = ?", (key,))
         return rejected
 
-    def _unindexed_grok_paths(self):
+    def _unindexed_grok_paths(self, file_session):
         # Pre-index ledgers still carry the session pseudonym in normalized
         # events. A source with absent or conflicting session evidence cannot
         # be inferred. Explicit associations take precedence over event data.
         paths = {}
-        for path_key, source, body in self.db.execute(
-            """SELECT locations.path_key, event_sources.source, events.body
+        fallback_by_identity = {}
+        for path_key, source, identity, body in self.db.execute(
+            """SELECT locations.path_key, event_sources.source, sources.identity, events.body
                FROM events JOIN event_sources ON event_sources.event_key = events.key
                JOIN locations ON locations.source = event_sources.source
+               JOIN sources ON sources.key = event_sources.source
                LEFT JOIN grok_source_sessions ON grok_source_sessions.path_key = locations.path_key
                WHERE events.harness = ? AND grok_source_sessions.path_key IS NULL""",
             (HARNESSES["grok"],),
         ):
+            if path_key in paths and paths[path_key] is None:
+                continue
             session = wire.parse(body)["s"]
             previous = paths.setdefault(path_key, session)
-            if session == source or session != previous:
+            if file_session is not None and identity not in fallback_by_identity:
+                fallback_by_identity[identity] = file_session(identity)
+            if session == source or session == fallback_by_identity.get(identity) or session != previous:
                 paths[path_key] = None
         by_session = {}
         for path_key, session in paths.items():
             if session is not None:
                 by_session.setdefault(session, set()).add(path_key)
-        return by_session
+        return by_session, {path_key for path_key, session in paths.items() if session is None}
 
     def _retire_sources(self, plan, owner_key, retires):
         for retired_path_key in retires:
@@ -317,19 +334,23 @@ class Local:
                     if source.complete and source.retires
                     and source.source_key not in rejected and source.source_key not in invalid_sources
                 ]
-                unindexed = self._unindexed_grok_paths() if any(
+                unindexed, unresolved = self._unindexed_grok_paths(plan.grok_file_session) if any(
                     source.grok_unified_session is not None for source in replacements
-                ) else {}
+                ) else ({}, set())
                 for source in replacements:
                     retires = set(source.retires)
                     session = source.grok_unified_session
                     if session is not None:
+                        self.db.execute("INSERT OR IGNORE INTO retired_grok_sessions VALUES (?)", (session,))
                         retires.update(row[0] for row in self.db.execute(
                             "SELECT path_key FROM grok_source_sessions WHERE session_key = ? AND legacy = 1",
                             (session,),
                         ))
                         retires.update(unindexed.get(session, ()))
+                    unresolved.difference_update(retires)
                     self._retire_sources(plan, source.source_key, sorted(retires))
+                if unresolved:
+                    logger.warning("retaining %d unresolved Grok v2 legacy source(s)", len(unresolved))
             for source, keep in reconcile.items():
                 if source not in rejected and source not in invalid_sources:
                     self.drop_source(source, keep)
@@ -368,10 +389,12 @@ class Local:
 class SourcePlan:
     """Resolve file identity from a snapshot. Only successful parses are applied."""
 
-    def __init__(self, sources, locations, retired=()):
+    def __init__(self, sources, locations, retired=(), retired_grok_sessions=()):
         self.sources = sources
         self.locations = locations
         self.retired = set(retired)
+        self.retired_grok_sessions = set(retired_grok_sessions)
+        self.grok_file_session = None
         self.path_by_source = {key: path for path, key in locations.items()}
         self.by_identity = {data[0]: key for key, data in sorted(sources.items(), reverse=True)}
         self.changes = {}
