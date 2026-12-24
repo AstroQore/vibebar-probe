@@ -31,11 +31,11 @@ assets from the public GitHub Release, verify the archive before extracting,
 then run the bundled installer:
 
 ```sh
-gh release download v0.3.1 --repo AstroQore/vibebar-probe \
-  --pattern 'vibebar-probe-0.3.1-linux-x86_64.tar.gz*'
-sha256sum -c vibebar-probe-0.3.1-linux-x86_64.tar.gz.sha256
-tar -xzf vibebar-probe-0.3.1-linux-x86_64.tar.gz
-cd vibebar-probe-0.3.1-linux-x86_64
+gh release download v0.3.2 --repo AstroQore/vibebar-probe \
+  --pattern 'vibebar-probe-0.3.2-linux-x86_64.tar.gz*'
+sha256sum -c vibebar-probe-0.3.2-linux-x86_64.tar.gz.sha256
+tar -xzf vibebar-probe-0.3.2-linux-x86_64.tar.gz
+cd vibebar-probe-0.3.2-linux-x86_64
 sudo ./install.sh                  # observes /root by default
 # Or: sudo ./install.sh --observe-user example
 ```
@@ -58,6 +58,12 @@ sudo /opt/vibebar-probe/current/vibebar-probe status
 ```
 
 ### Update and rollback
+
+In 0.3.2, the first scan after startup is still a full scan, then scanning
+becomes incremental: unchanged files get metadata checks only, and appended
+files are parsed only for new data. The daemon still sleeps after a scan
+exceeds its polling interval, keeps resident memory bounded, and preserves
+the wire payloads and v1 sequence rules.
 
 Download and verify the newer bundle in the same way, extract it, then run the
 bundled updater:

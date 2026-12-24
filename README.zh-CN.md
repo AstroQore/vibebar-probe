@@ -22,11 +22,11 @@
 文件，先校验再解压安装：
 
 ```sh
-gh release download v0.3.1 --repo AstroQore/vibebar-probe \
-  --pattern 'vibebar-probe-0.3.1-linux-x86_64.tar.gz*'
-sha256sum -c vibebar-probe-0.3.1-linux-x86_64.tar.gz.sha256
-tar -xzf vibebar-probe-0.3.1-linux-x86_64.tar.gz
-cd vibebar-probe-0.3.1-linux-x86_64
+gh release download v0.3.2 --repo AstroQore/vibebar-probe \
+  --pattern 'vibebar-probe-0.3.2-linux-x86_64.tar.gz*'
+sha256sum -c vibebar-probe-0.3.2-linux-x86_64.tar.gz.sha256
+tar -xzf vibebar-probe-0.3.2-linux-x86_64.tar.gz
+cd vibebar-probe-0.3.2-linux-x86_64
 sudo ./install.sh                  # 默认观察 /root
 # 或：sudo ./install.sh --observe-user example
 ```
@@ -48,6 +48,10 @@ sudo /opt/vibebar-probe/current/vibebar-probe status
 ```
 
 ### 更新与回滚
+
+0.3.2 启动后仍会先全量扫描一次，后续改为增量扫描：未变化的文件只检查元数据，
+有追加内容的文件只解析新增部分。单轮扫描超过轮询间隔后仍会休眠，常驻内存受控，
+线上载荷与 v1 序号规则保持不变。
 
 同样下载并校验新版本，解压后直接执行发布包内的更新脚本：
 
