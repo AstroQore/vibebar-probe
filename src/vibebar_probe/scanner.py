@@ -1551,10 +1551,9 @@ class UsageScanner:
                 emitted.append(fact)
         return emitted, replace(source, complete=complete), int(read.incomplete)
 
-    def _scan_one_grok_legacy_v1(
-        self, path: Path, observed: str
-    ) -> tuple[list[UsageFact], SourceObservation, int]:
-        source, generation = self._registered("grok", path)
+    def _read_grok_legacy_v1(
+        self, path: Path, source: SourceObservation
+    ) -> tuple[list[tuple[str, int, int, str]], int]:
         snapshots: list[tuple[float, int, int, str]] = []
         mtime = path.stat().st_mtime
         read = UsageRead()
@@ -1580,9 +1579,8 @@ class UsageScanner:
                 snapshots.append((epoch, offset, total, model))
         except ParserError as error:
             _skip_source("grok", source, error)
-            return [], source, 1
-        facts: list[UsageFact] = []
-        owner = (opaque_key(self.secret, "grok-v1-session", path.parent.name), "legacy")
+            return [], 1
+        deltas: list[tuple[str, int, int, str]] = []
         previous: int | None = None
         previous_offset = -1
         for epoch, offset, total, model in sorted(snapshots):
@@ -1592,34 +1590,52 @@ class UsageScanner:
             previous_offset = offset
             delta = total if previous is None or total < previous else total - previous
             previous = total
-            if delta <= 0:
-                continue
-            facts.append(
-                UsageFact(
-                    source.source_key,
-                    generation,
-                    opaque_key(self.secret, "event", source.source_key, generation, offset),
-                    "grok",
-                    timestamp(epoch),
-                    observed,
-                    self._bounded_text(model, 128),
-                    total_only_tokens=delta,
-                    accounting="total_only_estimate",
-                    grok_v1_owner=owner,
-                )
-            )
-        return facts, source, int(read.incomplete)
+            if delta > 0:
+                occurred = timestamp(epoch)
+                model = self._bounded_text(model, 128)
+                if delta > MAX_SAFE_INTEGER:
+                    raise ValueError("Grok legacy usage token count out of range")
+                deltas.append((occurred, offset, delta, model))
+        return deltas, int(read.incomplete)
 
-    def _grok_v1_session_kind(self, session_id: str, root: Path, host_root: Path) -> str | None:
+    def _scan_one_grok_legacy_v1(
+        self, path: Path, observed: str, read_result: tuple[list[tuple[str, int, int, str]], int] | None
+    ) -> tuple[list[UsageFact], SourceObservation, int]:
+        source, generation = self._registered("grok", path)
+        deltas, incomplete = read_result if read_result is not None else self._read_grok_legacy_v1(path, source)
+        owner = (opaque_key(self.secret, "grok-v1-session", path.parent.name), "legacy")
+        facts = [
+            UsageFact(
+                source.source_key,
+                generation,
+                opaque_key(self.secret, "event", source.source_key, generation, offset),
+                "grok",
+                occurred,
+                observed,
+                model,
+                total_only_tokens=delta,
+                accounting="total_only_estimate",
+                grok_v1_owner=owner,
+            )
+            for occurred, offset, delta, model in deltas
+        ]
+        return facts, source, incomplete
+
+    def _grok_v1_session_kind(
+        self, session_id: str, root: Path, host_root: Path, legacy_paths: list[Path]
+    ) -> str | None:
         state = getattr(self.generation, "__self__", None)
         lookup = getattr(state, "grok_v1_session_kind", None)
         if not callable(lookup):
             return None
         session_key = opaque_key(self.secret, "grok-v1-session", session_id)
-        legacy_keys = tuple(
-            opaque_key(self.secret, "source", "grok", str((root / session_id / filename).resolve()))
-            for filename in ("updates.jsonl", "events.jsonl")
-        )
+        # Direct paths also identify pre-upgrade sources whose files are gone.
+        legacy_keys = tuple(dict.fromkeys(
+            opaque_key(self.secret, "source", "grok", str(path.resolve()))
+            for path in (
+                *legacy_paths, root / session_id / "updates.jsonl", root / session_id / "events.jsonl"
+            )
+        ))
         unified_keys = (
             opaque_key(self.secret, "source", "grok", str((host_root / session_id / "usage.json").resolve())),
         )
@@ -1669,13 +1685,14 @@ class UsageScanner:
         if self.v2:
             all_legacy = list(legacy_updates)
         else:
+            legacy_events = self._files("grok", root, name="events.jsonl")
             updates_parents = {path.parent for path in legacy_updates}
             all_legacy = sorted(
                 set(
                     legacy_updates
                     + [
                         path
-                        for path in self._files("grok", root, name="events.jsonl")
+                        for path in legacy_events
                         if path.parent not in updates_parents
                     ]
                 )
@@ -1690,9 +1707,13 @@ class UsageScanner:
         unified_sessions_on_disk = {path.parent.name for path in unified}
 
         v1_session_kinds: dict[str, str | None] = {}
+        legacy_paths: dict[str, list[Path]] = defaultdict(list)
+        legacy_reads: dict[Path, tuple[list[tuple[str, int, int, str]], int]] = {}
         if not self.v2:
+            for path in (*legacy_updates, *legacy_events):
+                legacy_paths[path.parent.name].append(path)
             for sid in sorted(unified_sessions_on_disk | legacy_sessions_on_disk):
-                v1_session_kinds[sid] = self._grok_v1_session_kind(sid, root, host_root)
+                v1_session_kinds[sid] = self._grok_v1_session_kind(sid, root, host_root, legacy_paths[sid])
 
         incomplete = 0
         parsed_unified: dict[Path, tuple[str, list[dict[str, Any]], bool]] = {}
@@ -1718,6 +1739,26 @@ class UsageScanner:
                     # Pinned unified source became empty or incomplete; mark incomplete and do not switch.
                     incomplete += 1
                 continue
+            if not self.v2 and file_complete and rows:
+                has_source = getattr(getattr(self.generation, "__self__", None), "has_source", None)
+                # An older pruner may already have erased all usage operations.
+                # Only consider registrations that still yield actual legacy usage.
+                legacy_has_usage = False
+                for legacy_path in legacy_paths[session]:
+                    source_key = opaque_key(self.secret, "source", "grok", str(legacy_path.resolve()))
+                    if not callable(has_source) or not has_source(source_key):
+                        continue
+                    try:
+                        source = _observation("grok", legacy_path, self.secret)
+                        parsed = self._read_grok_legacy_v1(legacy_path, source)
+                    except (OSError, OverflowError, ValueError):
+                        continue
+                    legacy_reads[legacy_path] = parsed
+                    if parsed[0]:
+                        legacy_has_usage = True
+                        break
+                if legacy_has_usage:
+                    continue
             if file_complete and rows:
                 migrated.add(session)
                 parsed_unified[path] = (session, rows, file_complete)
@@ -1832,7 +1873,7 @@ class UsageScanner:
                     sources.append(legacy_source)
                 incomplete += legacy_inc
             elif path.parent.name not in v1_unified_with_facts:
-                legacy_facts, legacy_source, legacy_inc = self._scan_one_grok_legacy_v1(path, observed)
+                legacy_facts, legacy_source, legacy_inc = self._scan_one_grok_legacy_v1(path, observed, legacy_reads.get(path))
                 facts.extend(legacy_facts)
                 sources.append(legacy_source)
                 incomplete += legacy_inc

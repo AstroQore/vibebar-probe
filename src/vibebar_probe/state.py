@@ -89,6 +89,9 @@ class ProbeState:
             );
             CREATE INDEX IF NOT EXISTS outbox_delivery_idx
                 ON outbox(delivered_at, next_attempt_at, sequence);
+            CREATE TABLE IF NOT EXISTS grok_v1_pruned_usage_sources (
+                source_key TEXT PRIMARY KEY
+            );
             CREATE TABLE IF NOT EXISTS grok_v1_sessions (
                 session_key TEXT PRIMARY KEY,
                 kind TEXT NOT NULL CHECK (kind IN ('legacy', 'unified')),
@@ -117,6 +120,11 @@ class ProbeState:
         )
 
     def _has_source_usage(self, source_key: str) -> bool:
+        if self.connection.execute(
+            "SELECT 1 FROM grok_v1_pruned_usage_sources WHERE source_key = ?",
+            (source_key,),
+        ).fetchone() is not None:
+            return True
         return (
             self.connection.execute(
                 """SELECT 1 FROM operations
@@ -458,14 +466,24 @@ class ProbeState:
     def prune(self, replay_days: int, now: int | None = None) -> dict[str, int]:
         current = int(time.time()) if now is None else now
         cutoff = current - replay_days * 86400
+        expired_operations = """observed_at < ? AND queued_sequence IN (
+            SELECT sequence FROM outbox WHERE delivered_at IS NOT NULL AND delivered_at < ?
+        )"""
         with self.connection:
-            operations = self.connection.execute(
-                """DELETE FROM operations
-                   WHERE observed_at < ? AND queued_sequence IN (
-                       SELECT sequence FROM outbox
-                       WHERE delivered_at IS NOT NULL AND delivered_at < ?
-                   )""",
+            # Old facts carry only a source key, so keep it until discovery can
+            # associate it with the session. Preserve the evidence before deletion.
+            grok_usage = self.connection.execute(
+                f"""SELECT operation_json FROM operations WHERE {expired_operations}
+                    AND instr(operation_json, '"op":"usage_upsert"') > 0
+                    AND instr(operation_json, '"tool":"grok"') > 0""",
                 (cutoff, cutoff),
+            )
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO grok_v1_pruned_usage_sources(source_key) VALUES(?)",
+                ((json.loads(row["operation_json"])["source_key"],) for row in grok_usage),
+            )
+            operations = self.connection.execute(
+                f"DELETE FROM operations WHERE {expired_operations}", (cutoff, cutoff),
             ).rowcount
             outbox = self.connection.execute(
                 "DELETE FROM outbox WHERE delivered_at IS NOT NULL AND delivered_at < ?",

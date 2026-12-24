@@ -1,6 +1,7 @@
 """Synthetic parity fixtures for the v2 usage projection."""
 
 from contextlib import closing
+from dataclasses import replace
 import json
 import os
 import sqlite3
@@ -638,6 +639,81 @@ class ParserParityTests(unittest.TestCase):
             },
         }) + "\n", encoding="utf-8")
         return path
+
+    def _scan_v1_grok_state(self, state):
+        return UsageScanner(self.config, bytes(32), state.register_source,
+                            state_directory=self.root).scan()
+
+    def _write_grok_v1_unified_turn(self, session_id):
+        return self._write_grok_host_usage(self.root, session_id, [{
+            "turnId": "shared-turn-" + session_id,
+            "endedAt": "2030-01-01T12:00:00Z",
+            "modelUsage": {"grok-4": {"inputTokens": 13, "outputTokens": 4}},
+        }])
+
+    def test_v1_grok_finds_retained_usage_at_nested_legacy_path(self):
+        session_id = "nested-session"
+        self._write_grok_v1_legacy_turn(self.root, "example/" + session_id)
+        db_path = str(self.root / "probe.sqlite3")
+        with closing(ProbeState(db_path)) as state:
+            first = self._scan_v1_grok_state(state)
+            state.record_facts([replace(first.facts[0], grok_v1_owner=None)])
+        self._write_grok_v1_unified_turn(session_id)
+        with closing(ProbeState(db_path)) as state:
+            after = self._scan_v1_grok_state(state)
+            self.assertEqual([fact.event_key for fact in after.facts], [first.facts[0].event_key])
+            self.assertEqual(state.record_facts(after.facts), 0)
+            self.assertEqual(state.status()["unbatched_operations"], 1)
+
+    def test_v1_grok_prune_preserves_preupgrade_usage_evidence(self):
+        session_id = "pruned-session"
+        legacy = self._write_grok_v1_legacy_turn(self.root, session_id)
+        db_path = str(self.root / "probe.sqlite3")
+        with closing(ProbeState(db_path)) as state:
+            scan = self._scan_v1_grok_state(state)
+            # Model a 0.3.0 upsert already delivered and eligible for pruning.
+            state.record_facts([replace(scan.facts[0], grok_v1_owner=None)])
+            with state.connection:
+                state.connection.execute(
+                    """INSERT INTO outbox(sequence, envelope_json, created_at, delivered_at,
+                                          attempts, next_attempt_at)
+                       VALUES (1, '{}', ?, ?, 0, 0)""",
+                    (EPOCH, EPOCH),
+                )
+                state.connection.execute("UPDATE operations SET queued_sequence = 1")
+            self.assertEqual(state.prune(1, now=4_102_444_800), {"outbox": 1, "operations": 1})
+        legacy.unlink()
+        self._write_grok_v1_unified_turn(session_id)
+        with closing(ProbeState(db_path)) as state:
+            after = self._scan_v1_grok_state(state)
+            self.assertFalse(after.facts)
+            self.assertEqual(state.grok_v1_session_kind(
+                opaque_key(bytes(32), "grok-v1-session", session_id)
+            ), "legacy")
+
+    def test_v1_grok_recovers_already_pruned_usage_but_ignores_empty_registration(self):
+        used = self._write_grok_v1_legacy_turn(self.root, "used-session")
+        empty = self._write_grok_v1_legacy_turn(self.root, "empty-session")
+        empty.write_text('{"_meta":{"totalTokens":0}}\n', encoding="utf-8")
+        db_path = str(self.root / "probe.sqlite3")
+        with closing(ProbeState(db_path)) as state:
+            before = self._scan_v1_grok_state(state)
+            self.assertCountEqual([Path(source.path) for source in before.sources], [empty.resolve(), used.resolve()])
+            self.assertEqual(len(before.facts), 1)
+            state.record_facts([replace(before.facts[0], grok_v1_owner=None)])
+            # Simulate the old pruner, which kept registrations but no evidence.
+            with state.connection:
+                state.connection.execute("DELETE FROM operations")
+        self._write_grok_v1_unified_turn("used-session")
+        self._write_grok_v1_unified_turn("empty-session")
+        with closing(ProbeState(db_path)) as state:
+            after = self._scan_v1_grok_state(state)
+            self.assertCountEqual([fact.grok_v1_owner for fact in after.facts], [
+                (opaque_key(bytes(32), "grok-v1-session", "used-session"), "legacy"),
+                (opaque_key(bytes(32), "grok-v1-session", "empty-session"), "unified"),
+            ])
+            self.assertEqual(state.record_facts(after.facts), 2)
+            self.assertEqual(state.record_facts(self._scan_v1_grok_state(state).facts), 0)
 
     def test_v1_grok_registration_without_usage_does_not_own_session(self):
         db_path = str(self.root / "probe.sqlite3")
