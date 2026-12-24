@@ -1602,7 +1602,8 @@ class UsageScanner:
             if fact.event_key not in seen:
                 seen.add(fact.event_key)
                 emitted.append(fact)
-        return emitted, replace(source, complete=complete), int(read.incomplete)
+        session_key = self._session("grok", path.parent.name, source)
+        return emitted, replace(source, complete=complete, grok_legacy_session=session_key), int(read.incomplete)
 
     def _read_grok_legacy_v1(
         self, path: Path, source: SourceObservation
@@ -2004,7 +2005,10 @@ class UsageScanner:
                 facts.extend(session_facts)
                 if not self.v2 and session_facts:
                     v1_unified_with_facts.add(session)
-                sources.append(replace(source, complete=file_complete))
+                sources.append(replace(
+                    source, complete=file_complete,
+                    grok_unified_session=session_pseudonym if self.v2 else None,
+                ))
                 if not file_complete:
                     incomplete += 1
             elif self.v2:

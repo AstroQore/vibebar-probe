@@ -74,6 +74,11 @@ class Local:
             CREATE INDEX IF NOT EXISTS source_identity ON sources(identity);
             CREATE TABLE IF NOT EXISTS rollout_copies (source TEXT PRIMARY KEY, digest TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS locations (path_key TEXT PRIMARY KEY, source TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS grok_source_sessions (
+                path_key TEXT PRIMARY KEY, session_key TEXT NOT NULL, legacy INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS grok_source_sessions_owner
+                ON grok_source_sessions(session_key, legacy);
             CREATE TABLE IF NOT EXISTS retired_sources (
                 path_key TEXT PRIMARY KEY, replaced_by TEXT NOT NULL
             );
@@ -190,6 +195,17 @@ class Local:
                 self.drop_source(old, None)
             self.db.execute("INSERT OR REPLACE INTO sources VALUES (?, ?, ?, ?)",
                             (key, source.file_identity, source.size, generation))
+            if source.grok_legacy_session or source.grok_unified_session:
+                self.db.execute(
+                    """DELETE FROM grok_source_sessions WHERE path_key IN (
+                       SELECT path_key FROM locations WHERE source = ? AND path_key != ?)""",
+                    (key, path_key),
+                )
+                self.db.execute(
+                    "INSERT OR REPLACE INTO grok_source_sessions VALUES (?, ?, ?)",
+                    (path_key, source.grok_legacy_session or source.grok_unified_session,
+                     source.grok_legacy_session is not None),
+                )
             self.db.execute("DELETE FROM locations WHERE source = ? AND path_key != ?", (key, path_key))
             self.db.execute("INSERT OR REPLACE INTO locations VALUES (?, ?)", (path_key, key))
             if source.duplicate_digest:
@@ -198,12 +214,40 @@ class Local:
                 self.db.execute("DELETE FROM rollout_copies WHERE source = ?", (key,))
         return rejected
 
+    def _unindexed_grok_paths(self):
+        # Pre-index ledgers still carry the session pseudonym in normalized
+        # events. A source with absent or conflicting session evidence cannot
+        # be inferred. Explicit associations take precedence over event data.
+        paths = {}
+        for path_key, source, body in self.db.execute(
+            """SELECT locations.path_key, event_sources.source, events.body
+               FROM events JOIN event_sources ON event_sources.event_key = events.key
+               JOIN locations ON locations.source = event_sources.source
+               LEFT JOIN grok_source_sessions ON grok_source_sessions.path_key = locations.path_key
+               WHERE events.harness = ? AND grok_source_sessions.path_key IS NULL""",
+            (HARNESSES["grok"],),
+        ):
+            session = wire.parse(body)["s"]
+            previous = paths.setdefault(path_key, session)
+            if session == source or session != previous:
+                paths[path_key] = None
+        by_session = {}
+        for path_key, session in paths.items():
+            if session is not None:
+                by_session.setdefault(session, set()).add(path_key)
+        return by_session
+
     def _retire_sources(self, plan, owner_key, retires):
         for retired_path_key in retires:
             old_key = plan.locations.get(retired_path_key, retired_path_key)
             for target_key in ({old_key, retired_path_key} - {owner_key}):
                 self.drop_source(target_key, None)
                 self.db.execute("DELETE FROM sources WHERE key = ?", (target_key,))
+                self.db.execute(
+                    """DELETE FROM grok_source_sessions WHERE path_key IN (
+                       SELECT path_key FROM locations WHERE source = ? OR path_key = ?)""",
+                    (target_key, retired_path_key),
+                )
                 self.db.execute(
                     "DELETE FROM locations WHERE source = ? OR path_key = ?",
                     (target_key, retired_path_key),
@@ -268,14 +312,24 @@ class Local:
                 self.db.execute("INSERT OR IGNORE INTO dirty VALUES (?, ?)", row[:2])
                 self.db.execute("INSERT OR REPLACE INTO events VALUES (?, ?, ?, ?, ?)", (fact.event_key, *row))
             if plan is not None:
-                for source in sources:
-                    if (
-                        source.complete
-                        and source.retires
-                        and source.source_key not in rejected
-                        and source.source_key not in invalid_sources
-                    ):
-                        self._retire_sources(plan, source.source_key, source.retires)
+                replacements = [
+                    source for source in sources
+                    if source.complete and source.retires
+                    and source.source_key not in rejected and source.source_key not in invalid_sources
+                ]
+                unindexed = self._unindexed_grok_paths() if any(
+                    source.grok_unified_session is not None for source in replacements
+                ) else {}
+                for source in replacements:
+                    retires = set(source.retires)
+                    session = source.grok_unified_session
+                    if session is not None:
+                        retires.update(row[0] for row in self.db.execute(
+                            "SELECT path_key FROM grok_source_sessions WHERE session_key = ? AND legacy = 1",
+                            (session,),
+                        ))
+                        retires.update(unindexed.get(session, ()))
+                    self._retire_sources(plan, source.source_key, sorted(retires))
             for source, keep in reconcile.items():
                 if source not in rejected and source not in invalid_sources:
                     self.drop_source(source, keep)

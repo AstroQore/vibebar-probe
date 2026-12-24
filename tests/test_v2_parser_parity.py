@@ -1285,6 +1285,65 @@ class ParserParityTests(unittest.TestCase):
         self.assertEqual(ops[0]["op"], "usage_upsert")
         self.assertEqual((ops[0]["tokens"]["input"], ops[0]["tokens"]["output"]), (120, 30))
 
+    def test_v2_grok_retires_deleted_nested_source_from_the_ledger(self):
+        for pre_index in (False, True):
+            with self.subTest(pre_index=pre_index):
+                session = f"migrating-{pre_index}"
+                other_session = f"unrelated-{pre_index}"
+                home = self.root / str(pre_index)
+                db = home / "nested-retirement.v2"
+                config = SimpleNamespace(home_directory=str(home), codex_service_tier=None)
+
+                def scan(local):
+                    plan = local.source_plan()
+                    result = UsageScanner(config, bytes(32), plan.register, v2=True, state_directory=home).scan()
+                    local.ingest(result.facts, "", plan=plan, sources=result.sources)
+                    return result
+
+                def legacy_turn(sid, tokens, *, include_session):
+                    path = home / ".grok/sessions/example" / sid / "updates.jsonl"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    params = {
+                        "_meta": {"eventId": sid + "-old-turn", "agentTimestampMs": EPOCH * 1000},
+                        "update": {
+                            "sessionUpdate": "turn_completed",
+                            "usage": {"modelUsage": {"grok-4": {"inputTokens": tokens}}},
+                        },
+                    }
+                    if include_session:
+                        params["sessionId"] = sid
+                    path.write_text(json.dumps({"params": params}) + "\n", encoding="utf-8")
+                    return path
+
+                legacy = legacy_turn(session, 100, include_session=pre_index)
+                other = legacy_turn(other_session, 40, include_session=True)
+                legacy_key = _observation("grok", legacy, bytes(32)).source_key
+                with Local(db) as local:
+                    initial = scan(local)
+                    self.assertCountEqual([fact.input_tokens for fact in initial.facts], [100, 40])
+                    if pre_index:
+                        local.db.execute("DROP TABLE IF EXISTS grok_source_sessions")
+                # Keep the deleted inodes alive so this exercises ledger lookup,
+                # rather than SourcePlan's replacement handling for a reused inode.
+                with legacy.open("rb"), other.open("rb"), Local(db) as local:
+                    legacy.unlink()
+                    other.unlink()
+                    host = self._write_grok_host_usage(home, session, [{
+                        "turnId": session + "-new-turn",
+                        "endedAt": "2030-01-01T12:00:00Z",
+                        "modelUsage": {"grok-4": {"inputTokens": 100}},
+                    }])
+                    for _ in range(2):
+                        scan(local)
+                        self.assertCountEqual(
+                            [json.loads(row[0])["in"] for row in local.db.execute("SELECT body FROM events")],
+                            [40, 100],
+                        )
+                        self.assertIsNotNone(local.db.execute(
+                            "SELECT 1 FROM retired_sources WHERE path_key = ?", (legacy_key,)
+                        ).fetchone())
+                host.unlink()
+
     def test_v2_grok_migration_validates_before_retiring_and_stays_retired(self):
         session_id = "11111111-2222-4333-8444-555555555555"
         legacy_path = self.root / ".grok/sessions" / session_id / "updates.jsonl"

@@ -107,6 +107,8 @@ class SourceObservation:
     complete: bool = True
     duplicate_digest: str | None = None
     retires: tuple[str, ...] = ()
+    grok_legacy_session: str | None = None
+    grok_unified_session: str | None = None
 
 
 @dataclass(frozen=True)
