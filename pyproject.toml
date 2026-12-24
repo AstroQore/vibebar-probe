@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vibebar-probe"
-version = "0.3.1"
+version = "0.3.2"
 description = "Outbound-only encrypted usage probe for Vibe Bar"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
