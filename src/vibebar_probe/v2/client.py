@@ -759,7 +759,9 @@ class Writer:
                     config, getattr(self, "scan_secret", self.secret), plan.register, v2=True, rollout_copies=copies,
                     state_directory=Path(self.local.path).absolute().parent,
                     antigravity_cache=getattr(self, "antigravity_cache", None),
-                    scan_guard=guard, scan_cache=getattr(self, "scan_cache", None),
+                    # Rejoin may preserve the scanner secret while resetting the ledger.
+                    writer_id=getattr(self, "device", None), scan_guard=guard,
+                    scan_cache=getattr(self, "scan_cache", None),
                 )
                 result = scanner.scan(consume=consume) if consume is not None else scanner.scan()
                 task.set_result((result, plan))

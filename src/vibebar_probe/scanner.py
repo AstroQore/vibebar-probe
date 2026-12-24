@@ -162,7 +162,7 @@ def _iso_datetime(value: str) -> datetime:
     return datetime.fromisoformat(normalized.replace("Z", "+00:00"))
 
 
-def _date(value: object, fallback: float) -> str:
+def _date(value: object) -> str:
     if isinstance(value, str):
         try:
             normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
@@ -171,7 +171,13 @@ def _date(value: object, fallback: float) -> str:
                 return timestamp(parsed)
         except ValueError:
             pass
-    return timestamp(fallback)
+    # Keep missing clocks distinct from explicit times equal to the old
+    # mtime. Append can move the fallback for every cached candidate.
+    return ""
+
+
+def _with_clock(fact: UsageFact, mtime: float) -> UsageFact:
+    return fact if fact.occurred_at else replace(fact, occurred_at=timestamp(mtime))
 
 
 def _open_regular(path: Path) -> int | None:
@@ -936,6 +942,7 @@ class UsageScanner:
         antigravity_cache: AntigravityCache | None = None,
         scan_guard: ScanGuard | None = None,
         scan_cache: ScanCache | None = None,
+        writer_id: str | None = None,
     ) -> None:
         self.config = config
         self.v2 = v2
@@ -948,13 +955,15 @@ class UsageScanner:
         self.generation = generation
         self.cache = scan_cache or ScanCache()
         self.incremental = scan_cache is not None
+        self.writer_id = writer_id
         self.stats = {}
         self.resolved = {}
         self.inventory = None
 
     def scan(self, observed_at: datetime | None = None, *, consume=None) -> ScanResult:
         observed = timestamp(observed_at)
-        self.cache.begin((self.home, self.secret, self.v2, self.config.codex_service_tier, self.state_directory))
+        self.cache.begin((self.home, self.secret, self.v2, self.writer_id,
+                          self.config.codex_service_tier, self.state_directory))
         self.stats.clear()
         self.resolved.clear()
         self.skipped_events = 0
@@ -1304,7 +1313,7 @@ class UsageScanner:
                                 responses.append(UsageFact(
                                     source.source_key, generation,
                                     event_key,
-                                    "codex", _date(obj.get("timestamp"), mtime), observed, model,
+                                    "codex", _date(obj.get("timestamp")), observed, model,
                                     input_tokens=max(0, prompt - cached), output_tokens=output,
                                     cache_read_tokens=cached, session_pseudonym=session,
                                     portable_id=portable, service_tier=tier or current_tier,
@@ -1382,7 +1391,7 @@ class UsageScanner:
                             generation,
                             event_key,
                             "codex",
-                            _date(obj.get("timestamp"), mtime),
+                            _date(obj.get("timestamp")),
                             observed,
                             model,
                             input_tokens=max(0, delta[0] - delta[1]),
@@ -1427,7 +1436,7 @@ class UsageScanner:
                     else:
                         responses.append(fact)
                 file_facts = responses
-            facts.extend(file_facts)
+            facts.extend(_with_clock(fact, mtime) for fact in file_facts)
         self.incomplete_sources["codex"] = self.incomplete_sources.get("codex", 0) + incomplete
         return facts, sources, "error" if self.v2 and len(sources) + aliases != len(files) else "ok" if files else "absent"
 
@@ -1501,7 +1510,7 @@ class UsageScanner:
                         generation,
                         event_key,
                         "claude",
-                        _date(obj.get("timestamp"), mtime),
+                        _date(obj.get("timestamp")),
                         observed,
                         self._bounded_text(message["model"], 128) if isinstance(message.get("model"), str) else "claude-sonnet-4-5",
                         input_tokens=input_tokens,
@@ -1535,7 +1544,8 @@ class UsageScanner:
             for event_key, candidate in candidates:
                 existing = winners.get(event_key)
                 if existing is None or self._claude_wins(candidate, existing):
-                    winners[event_key] = candidate
+                    winners[event_key] = (candidate if candidate.fact.occurred_at else
+                                          replace(candidate, fact=_with_clock(candidate.fact, mtime)))
         self.incomplete_sources["claude"] = self.incomplete_sources.get("claude", 0) + incomplete
         return [winners[key].fact for key in sorted(winners)], sources, "error" if self.v2 and len(sources) != len(files) else "ok" if files else "absent"
 
@@ -1910,7 +1920,7 @@ class UsageScanner:
     def _read_grok_legacy_v1(
         self, path: Path, source: SourceObservation
     ) -> tuple[list[tuple[str, int, int, str]], int]:
-        snapshots: list[tuple[float, int, int, str]] = []
+        snapshots: list[tuple[float | None, int, int, str | None]] = []
         mtime = self._stat(path).st_mtime
         read = UsageRead()
         try:
@@ -1924,11 +1934,11 @@ class UsageScanner:
                 total = _int(meta.get("totalTokens"))
                 raw_ms = meta.get("agentTimestampMs")
                 try:
-                    epoch = float(raw_ms) / 1000 if raw_ms is not None else mtime
+                    epoch = float(raw_ms) / 1000 if raw_ms is not None else None
                 except (TypeError, ValueError):
-                    epoch = mtime
+                    epoch = None
                 direct_model = meta.get("model_id") or meta.get("modelId") or obj.get("model_id") or obj.get("modelId")
-                model = str(direct_model) if isinstance(direct_model, str) and direct_model else self._grok_model_at(epoch, timeline, fallback_model)
+                model = direct_model if isinstance(direct_model, str) and direct_model else None
                 snapshots.append((epoch, offset, total, model))
             self._remember(path, read, snapshots, len(snapshots) + len(timeline))
         except ParserError as error:
@@ -1937,7 +1947,11 @@ class UsageScanner:
         deltas: list[tuple[str, int, int, str]] = []
         previous: int | None = None
         previous_offset = -1
-        for epoch, offset, total, model in sorted(snapshots):
+        # Resolve the current clock before ordering snapshots and differencing.
+        dated = ((mtime if epoch is None else epoch, offset, total, model)
+                 for epoch, offset, total, model in snapshots)
+        for epoch, offset, total, model in sorted(dated):
+            model = model or self._grok_model_at(epoch, timeline, fallback_model)
             gap = bisect_right(read.gaps, previous_offset)
             if gap < len(read.gaps) and read.gaps[gap] < offset:
                 previous, previous_offset = total, offset

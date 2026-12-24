@@ -2,6 +2,7 @@
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 from vibebar_probe import cli, scanner
 from vibebar_probe.state import ProbeState
+from vibebar_probe.v2.client import Writer
 from vibebar_probe.v2.local import Local
 
 
@@ -135,6 +137,46 @@ class IncrementalTests(unittest.TestCase):
             with self.paths["grok"].open("a") as stream:
                 stream.write(line("grok", 9))
             self.assertEqual([f.total_only_tokens for f in self.scan(legacy=state)[1]], [3, 6])
+
+    def test_append_refreshes_missing_clocks_before_legacy_deltas(self):
+        with closing(ProbeState(self.root / "legacy.db")) as state:
+            for kind, path in self.paths.items():
+                row = json.loads(line(kind, 3))
+                row.pop("timestamp")
+                if kind == "grok":
+                    del row["params"]["_meta"]["agentTimestampMs"]
+                path.write_text(json.dumps(row) + "\n")
+                os.utime(path, (1893499100, 1893499100))
+            self.scan(legacy=state)
+            for kind, path in self.paths.items():
+                with path.open("a") as stream:
+                    stream.write(line(kind, 7))
+                os.utime(path, (1893499300, 1893499300))
+            _, resumed = self.scan(legacy=state)
+            self.cache = scanner.ScanCache()
+            _, cold = self.scan(legacy=state)
+            self.assertEqual(resumed, cold)
+            self.assertEqual([f.total_only_tokens for f in resumed if f.tool == "grok"], [7, 3])
+
+    def test_rejoin_replays_unchanged_files_with_same_scanner_secret(self):
+        writer = SimpleNamespace(local=self.local, stopping=lambda: False, scan_cache=self.cache,
+                                 scan_secret=bytes(32), secret=bytes(32), device="first")
+
+        def cycle():
+            facts = []
+            result, plan = Writer.scan(writer, self.config, allow_heartbeat=False, consume=facts.extend)
+            self.local.ingest(facts, "", plan=plan, sources=result.sources)
+            self.cache.acknowledge()
+            return len(facts)
+
+        self.assertEqual(cycle(), 3)
+        self.assertEqual(cycle(), 0)
+        with self.local.db:
+            for table in ("sources", "locations", "events", "event_sources"):
+                self.local.db.execute(f"DELETE FROM {table}")
+        writer.device = "second"
+        self.assertEqual(cycle(), 3)
+        self.assertEqual(self.local.db.execute("SELECT count(*) FROM events").fetchone()[0], 3)
 
     def test_daemon_waits_after_overrun(self):
         self.assertEqual(cli._next_scan(10, 20, 60), 70)
