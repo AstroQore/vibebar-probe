@@ -79,7 +79,20 @@ Initial parsers may read only the configured equivalents of:
   only `gen_metadata(idx, data)`, `trajectory_metadata_blob(id, data)`, and
   `steps(metadata)` to place token records on the clock.
 - Grok CLI: `.grok/sessions/**/updates.jsonl`, with documented sibling metadata
-  used for model attribution and the fork boundary in `summary.json`.
+  used for model attribution and the fork boundary in `summary.json`, plus
+  unified Grok Build CLI `.grok/agent-host/sessions/<id>/usage.json`
+  (self-contained; never reads `session.sqlite` or transcripts). For frozen v1
+  ownership checks, the optional sibling `meta.json` supplies creation timestamps
+  only. Matching Vibe
+  Bar on macOS, a unified `usage.json` that parses completely with at least one
+  valid turn is treated as a whole-session replacement for the legacy
+  `.grok/sessions/<id>/` session (assuming the unified file's `turns` list is
+  complete). Consequently, once a session migrates and its legacy source is
+  retired in v2, any turns later appended to the same session by the legacy
+  Grok CLI will not be collected (and if the unified file later disappears or
+  is corrupted, the legacy source stays retired rather than being re-ingested).
+  In frozen v1, sessions already registered under a legacy source stay on that
+  legacy source without switching to the unified file.
 
 Never add auth files or broad config directories to this list. Codex service
 tier should be an explicit probe setting instead of reading an entire config

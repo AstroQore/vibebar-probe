@@ -38,11 +38,13 @@ for command in awk cp grep install mktemp sha256sum stat systemctl tar; do
 done
 
 script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+script_path="$script_dir/$(basename -- "$0")"
 bundle_dir="${bundle_dir:-$script_dir}"
 bundle_dir="$(CDPATH= cd -- "$bundle_dir" && pwd -P)"
 binary="$bundle_dir/vibebar-probe"
 version_file="$bundle_dir/VERSION"
 checksums="$bundle_dir/SHA256SUMS"
+bundle_update="$bundle_dir/update.sh"
 [[ -f "$binary" && ! -L "$binary" ]] || { echo "bundle binary is missing or is a symlink" >&2; exit 1; }
 [[ -f "$version_file" && -f "$checksums" ]] || { echo "bundle metadata is incomplete" >&2; exit 1; }
 for file in LICENSE update.sh migrate-legacy-dropin.sh \
@@ -52,6 +54,16 @@ for file in LICENSE update.sh migrate-legacy-dropin.sh \
     exit 1
   }
 done
+
+expected_updater="$(awk '$2 == "update.sh" { print $1 }' "$checksums")"
+[[ "$expected_updater" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid SHA256SUMS" >&2; exit 1; }
+(
+  cd "$bundle_dir"
+  sha256sum -c SHA256SUMS >/dev/null
+)
+if [[ "$script_path" != "$bundle_update" && "${VIBEBAR_PROBE_UPDATE_DELEGATED:-0}" != "1" ]]; then
+  exec env VIBEBAR_PROBE_UPDATE_DELEGATED=1 bash "$bundle_update" --bundle "$bundle_dir"
+fi
 
 version="$(tr -d '\r\n' < "$version_file")"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || {
@@ -65,15 +77,100 @@ warn_legacy_rollback() {
       ;;
   esac
 }
+warn_custom_observed_home_dropin() {
+  echo "Unrecognized observed-home drop-in $1; add BindReadOnlyPaths=-<observed-home>/.grok/agent-host/sessions under [Service] using the actual observed home path." >&2
+}
+
+observed_home_dropin_needs_migration() {
+  local dropin="$1"
+  [[ -f "$dropin" ]] || return 1
+
+  local observe_home=""
+  local has_target=false
+  local saw_section=false
+  local line path prefix rest
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ""|\#*)
+        continue
+        ;;
+      "[Service]")
+        saw_section=true
+        continue
+        ;;
+      BindReadOnlyPaths=*)
+        [[ "$saw_section" == true ]] || {
+          warn_custom_observed_home_dropin "$dropin"
+          return 1
+        }
+        path="${line#BindReadOnlyPaths=}"
+        path="${path#-}"
+        prefix=""
+        for rest in \
+          /.codex/sessions \
+          /.codex/archived_sessions \
+          /.claude/projects \
+          /.config/claude/projects \
+          /.gemini/antigravity/conversations \
+          /.gemini/antigravity-cli/conversations \
+          /.gemini/antigravity-ide/conversations \
+          /.grok/sessions \
+          /.grok/agent-host/sessions; do
+          if [[ "$path" == *"$rest" ]]; then
+            prefix="${path%"$rest"}"
+            if [[ "$rest" == "/.grok/agent-host/sessions" ]]; then
+              has_target=true
+            fi
+            break
+          fi
+        done
+        if [[ -z "$prefix" || ! "$prefix" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+          warn_custom_observed_home_dropin "$dropin"
+          return 1
+        fi
+        if [[ -n "$observe_home" && "$observe_home" != "$prefix" ]]; then
+          warn_custom_observed_home_dropin "$dropin"
+          return 1
+        fi
+        observe_home="$prefix"
+        ;;
+      *)
+        warn_custom_observed_home_dropin "$dropin"
+        return 1
+        ;;
+    esac
+  done < "$dropin"
+
+  if [[ -z "$observe_home" ]]; then
+    warn_custom_observed_home_dropin "$dropin"
+    return 1
+  fi
+  [[ "$has_target" == false ]] || return 1
+  printf '%s\n' "$observe_home"
+}
+
+migrate_observed_home_dropin() {
+  local dropin="$1"
+  local observe_home
+  observe_home="$(observed_home_dropin_needs_migration "$dropin")" || return 0
+
+  local temporary
+  temporary="$(mktemp)" || return 1
+  if ! awk '{print}' "$dropin" > "$temporary" \
+     || ! printf 'BindReadOnlyPaths=-%s/.grok/agent-host/sessions\n' "$observe_home" >> "$temporary" \
+     || ! install -m 0644 "$temporary" "$dropin"; then
+    rm -f "$temporary"
+    return 1
+  fi
+  rm -f "$temporary" || true
+  echo "Updated observed-home drop-in: $dropin"
+}
 warn_legacy_rollback "$version"
 expected="$(awk '$2 == "vibebar-probe" { print $1 }' "$checksums")"
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid SHA256SUMS" >&2; exit 1; }
 actual="$(sha256sum "$binary" | awk '{print $1}')"
 [[ "$actual" == "$expected" ]] || { echo "binary checksum mismatch" >&2; exit 1; }
-(
-  cd "$bundle_dir"
-  sha256sum -c SHA256SUMS >/dev/null
-)
 
 install_root=/opt/vibebar-probe
 release_dir="$install_root/releases/${version}-${actual:0:12}"
@@ -94,20 +191,38 @@ reported_version="$($release_dir/vibebar-probe version)"
 }
 "$release_dir/vibebar-probe" self-test >/dev/null
 
+default_runtime=/etc/systemd/system/vibebar-probe.service.d/runtime.conf
+template_runtime=/etc/systemd/system/vibebar-probe@.service.d/runtime.conf
+default_observed=/etc/systemd/system/vibebar-probe.service.d/10-observed-home.conf
+template_observed=/etc/systemd/system/vibebar-probe@.service.d/10-observed-home.conf
+
 if [[ -e "$current_link" && ! -L "$current_link" ]]; then
   echo "$current_link exists but is not a symlink; refusing to overwrite it" >&2
   exit 1
 fi
+migrate_default_observed=false
+migrate_template_observed=false
+if observed_home_dropin_needs_migration "$default_observed" >/dev/null; then
+  migrate_default_observed=true
+fi
+if observed_home_dropin_needs_migration "$template_observed" >/dev/null; then
+  migrate_template_observed=true
+fi
+
 previous=""
 if [[ -L "$current_link" ]]; then
   previous="$(readlink "$current_link")"
-  if [[ "$previous" == "$release_dir" ]]; then
+  if [[ "$previous" == "$release_dir" ]] \
+     && [[ "$migrate_default_observed" == false && "$migrate_template_observed" == false ]]; then
     echo "VibeBar Probe $version is already current"
     exit 0
   fi
 fi
 
-mapfile -t active_units < <(
+active_units=()
+while IFS= read -r unit; do
+  [[ -n "$unit" ]] && active_units+=("$unit")
+done < <(
   systemctl list-units --type=service --state=active 'vibebar-probe*.service' \
     --no-legend --plain | awk '{print $1}'
 )
@@ -121,10 +236,10 @@ unit_backup="$backup_root/units-$(date -u +%Y%m%dT%H%M%SZ)-${version}"
 install -d -m 0700 "$unit_backup"
 had_default_unit=false
 had_template_unit=false
-default_runtime=/etc/systemd/system/vibebar-probe.service.d/runtime.conf
-template_runtime=/etc/systemd/system/vibebar-probe@.service.d/runtime.conf
 had_default_runtime=false
 had_template_runtime=false
+had_default_observed=false
+had_template_observed=false
 if [[ -f /etc/systemd/system/vibebar-probe.service ]]; then
   cp -p /etc/systemd/system/vibebar-probe.service "$unit_backup/"
   had_default_unit=true
@@ -140,6 +255,14 @@ fi
 if [[ -f "$template_runtime" ]]; then
   cp -p "$template_runtime" "$unit_backup/template-runtime.conf"
   had_template_runtime=true
+fi
+if [[ -f "$default_observed" ]]; then
+  cp -p "$default_observed" "$unit_backup/default-observed-home.conf"
+  had_default_observed=true
+fi
+if [[ -f "$template_observed" ]]; then
+  cp -p "$template_observed" "$unit_backup/template-observed-home.conf"
+  had_template_observed=true
 fi
 restore_unit_files() {
   if [[ "$had_default_unit" == true ]]; then
@@ -157,6 +280,12 @@ restore_unit_files() {
   fi
   if [[ "$had_template_runtime" == true ]]; then
     cp -p "$unit_backup/template-runtime.conf" "$template_runtime"
+  fi
+  if [[ "$had_default_observed" == true ]]; then
+    cp -p "$unit_backup/default-observed-home.conf" "$default_observed"
+  fi
+  if [[ "$had_template_observed" == true ]]; then
+    cp -p "$unit_backup/template-observed-home.conf" "$template_observed"
   fi
   systemctl daemon-reload
 }
@@ -178,6 +307,8 @@ if ! install -m 0644 "$bundle_dir/systemd/vibebar-probe.service" \
         "$default_runtime" "/usr/bin/python3 -m vibebar_probe.cli run" \
    || ! "$bundle_dir/migrate-legacy-dropin.sh" \
         "$template_runtime" "/usr/bin/python3 -m vibebar_probe.cli --profile %i run" \
+   || { [[ "$migrate_default_observed" == true ]] && ! migrate_observed_home_dropin "$default_observed"; } \
+   || { [[ "$migrate_template_observed" == true ]] && ! migrate_observed_home_dropin "$template_observed"; } \
    || ! systemctl daemon-reload; then
   restore_unit_files || true
   for unit in "${active_units[@]}"; do systemctl start "$unit" || true; done

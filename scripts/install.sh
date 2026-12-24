@@ -73,7 +73,8 @@ for unit in vibebar-probe.service vibebar-probe@.service; do
       .gemini/antigravity/conversations \
       .gemini/antigravity-cli/conversations \
       .gemini/antigravity-ide/conversations \
-      .grok/sessions; do
+      .grok/sessions \
+      .grok/agent-host/sessions; do
       printf 'BindReadOnlyPaths=-%s/%s\n' "$observe_home" "$relative"
     done
   } > "$temporary"
@@ -101,5 +102,5 @@ Installation complete. No inbound port was opened.
 
 Future verified bundles update with:
 
-   /usr/local/sbin/vibebar-probe-update --bundle /path/to/extracted-bundle
+   /path/to/extracted-bundle/update.sh
 EOF

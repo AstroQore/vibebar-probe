@@ -33,6 +33,8 @@ class UsageFact:
     session_pseudonym: str | None = None
     cache_creation_1h_tokens: int = 0
     request_status: str | None = None
+    # Local ledger metadata, omitted by operation().
+    grok_v1_owner: tuple[str, str] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         token_counts = (
@@ -104,6 +106,9 @@ class SourceObservation:
     size: int
     complete: bool = True
     duplicate_digest: str | None = None
+    retires: tuple[str, ...] = ()
+    grok_legacy_session: str | None = None
+    grok_unified_session: str | None = None
 
 
 @dataclass(frozen=True)
@@ -118,3 +123,4 @@ class ScanResult:
     omitted_total_only: int = 0
     oversized_non_usage: int = 0
     quarantined_rows: dict[str, int] = field(default_factory=dict)
+    grok_v1_withheld: dict[str, int] = field(default_factory=dict)

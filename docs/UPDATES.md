@@ -120,8 +120,9 @@ boundary:
 1. Download both `vibebar-probe-<version>-linux-x86_64.tar.gz` and its
    `.sha256` asset from the matching GitHub Release.
 2. Run `sha256sum -c` before extracting.
-3. Run the bundled installer for a first install, or the installed updater with
-   `--bundle` for an existing machine.
+3. Run the bundled `install.sh` for a first install, or the bundled `update.sh`
+   for an existing machine (once installed, `/usr/local/sbin/vibebar-probe-update --bundle DIR`
+   also delegates to the verified `update.sh` inside `DIR`).
 4. Verify systemd, `vibebar-probe status`, the encrypted Relay receipt, and the
    Core's imported sequence.
 

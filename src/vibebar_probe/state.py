@@ -89,12 +89,141 @@ class ProbeState:
             );
             CREATE INDEX IF NOT EXISTS outbox_delivery_idx
                 ON outbox(delivered_at, next_attempt_at, sequence);
+            CREATE TABLE IF NOT EXISTS grok_v1_pruned_usage_sources (
+                source_key TEXT PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS grok_v1_source_sessions (
+                source_key TEXT PRIMARY KEY,
+                session_key TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('legacy', 'unified')),
+                historical INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS grok_v1_source_sessions_session_idx
+                ON grok_v1_source_sessions(session_key);
+            CREATE TABLE IF NOT EXISTS grok_v1_sessions (
+                session_key TEXT PRIMARY KEY,
+                kind TEXT NOT NULL CHECK (kind IN ('legacy', 'unified')),
+                fact_backed INTEGER NOT NULL DEFAULT 0
+            );
             """
         )
-        self.connection.execute(
-            "INSERT OR IGNORE INTO metadata(key, value) VALUES('next_sequence', '1')"
+        with self.connection:
+            self.connection.execute(
+                "INSERT OR IGNORE INTO metadata(key, value) VALUES('next_sequence', '1')"
+            )
+            # Earlier builds could pin a session before recording its usage.
+            columns = self.connection.execute("PRAGMA table_info(grok_v1_sessions)")
+            if not any(column["name"] == "fact_backed" for column in columns):
+                self.connection.execute(
+                    "ALTER TABLE grok_v1_sessions ADD COLUMN fact_backed INTEGER NOT NULL DEFAULT 0"
+                )
+
+    def has_source(self, source_key: str) -> bool:
+        return (
+            self.connection.execute(
+                "SELECT 1 FROM sources WHERE source_key = ? LIMIT 1",
+                (source_key,),
+            ).fetchone()
+            is not None
         )
-        self.connection.commit()
+
+    def _has_source_usage(self, source_key: str) -> bool:
+        if self.connection.execute(
+            "SELECT 1 FROM grok_v1_pruned_usage_sources WHERE source_key = ?",
+            (source_key,),
+        ).fetchone() is not None:
+            return True
+        return (
+            self.connection.execute(
+                """SELECT 1 FROM operations
+                   WHERE instr(operation_json, '"op":"usage_upsert"') > 0
+                     AND instr(operation_json, ?) > 0 LIMIT 1""",
+                ('"source_key":"' + source_key + '"',),
+            ).fetchone()
+            is not None
+        )
+
+    def index_grok_v1_sources(
+        self, discovered: dict[str, tuple[str, str]], possible: dict[str, tuple[str, str]]
+    ) -> tuple[set[str], set[str], int | float | None]:
+        """Return registered keys, missing known legacy sessions, and the latest unmatched usage cutoff."""
+        with self.connection:
+            last_observed = dict(self.connection.execute(
+                "SELECT source_key, observed_at FROM sources WHERE tool = 'grok'"
+            ))
+            registered = set(last_observed)
+            registered.update(row[0] for row in self.connection.execute(
+                "SELECT source_key FROM grok_v1_pruned_usage_sources"
+            ))
+            candidates = {key: possible[key] for key in registered if key in possible}
+            candidates.update(discovered)
+            self.connection.executemany(
+                """INSERT OR IGNORE INTO grok_v1_source_sessions
+                   (source_key, session_key, kind, historical) VALUES (?, ?, ?, ?)""",
+                ((key, session, kind, key in registered) for key, (session, kind) in candidates.items()),
+            )
+            indexed = self.connection.execute(
+                "SELECT source_key, session_key, kind, historical FROM grok_v1_source_sessions"
+            ).fetchall()
+        missing_legacy = {
+            row["session_key"] for row in indexed
+            if row["kind"] == "legacy" and row["historical"] and row["source_key"] not in discovered
+        }
+        unattached = registered - {row["source_key"] for row in indexed}
+        # Without an observation clock for a surviving prune marker, no date
+        # rules it out. Bare registrations and source resets are not evidence.
+        cutoff = max(
+            (last_observed.get(key, float("inf")) for key in unattached if self._has_source_usage(key)),
+            default=None,
+        )
+        return registered, missing_legacy, cutoff
+
+    def grok_v1_session_kind(
+        self,
+        session_key: str,
+        *,
+        legacy_source_keys: tuple[str, ...] = (),
+        unified_source_keys: tuple[str, ...] = (),
+        persist: bool = True,
+    ) -> str | None:
+        row = self.connection.execute(
+            "SELECT kind, fact_backed FROM grok_v1_sessions WHERE session_key = ?",
+            (session_key,),
+        ).fetchone()
+        backed = str(row["kind"]) if row is not None and row["fact_backed"] else None
+        keys = {"legacy": list(legacy_source_keys), "unified": list(unified_source_keys)}
+        for indexed in self.connection.execute(
+            "SELECT source_key, kind FROM grok_v1_source_sessions WHERE session_key = ?",
+            (session_key,),
+        ):
+            keys[indexed["kind"]].append(indexed["source_key"])
+        proved = {
+            kind for kind, sources in keys.items()
+            if kind == backed or any(self._has_source_usage(key) for key in sources)
+        }
+        if len(proved) > 1:
+            return "conflict"
+        if backed:
+            return backed
+        if proved:
+            kind = proved.pop()
+            if persist:
+                with self.connection:
+                    return self._record_grok_v1_owner(session_key, kind)
+            return kind
+        return None
+
+    def _record_grok_v1_owner(self, session_key: str, kind: str) -> str:
+        self.connection.execute(
+            """INSERT INTO grok_v1_sessions(session_key, kind, fact_backed) VALUES(?, ?, 1)
+               ON CONFLICT(session_key) DO UPDATE SET kind = excluded.kind, fact_backed = 1
+               WHERE grok_v1_sessions.fact_backed = 0""",
+            (session_key, kind),
+        )
+        return str(self.connection.execute(
+            "SELECT kind FROM grok_v1_sessions WHERE session_key = ?",
+            (session_key,),
+        ).fetchone()["kind"])
 
     def register_source(self, source: SourceObservation, observed_at: int | None = None) -> int | None:
         now = int(time.time()) if observed_at is None else observed_at
@@ -160,8 +289,16 @@ class ProbeState:
 
     def record_facts(self, facts: tuple[UsageFact, ...] | list[UsageFact]) -> int:
         changed = 0
+        owners: dict[str, str] = {}
         with self.connection:
             for fact in facts:
+                if fact.grok_v1_owner is not None:
+                    session_key, kind = fact.grok_v1_owner
+                    if session_key not in owners:
+                        # Commit the pin only if its accompanying fact is recorded.
+                        owners[session_key] = self._record_grok_v1_owner(session_key, kind)
+                    if owners[session_key] != kind:
+                        continue
                 operation = fact.operation()
                 rendered = canonical_json(operation).decode("utf-8")
                 row = self.connection.execute(
@@ -382,14 +519,24 @@ class ProbeState:
     def prune(self, replay_days: int, now: int | None = None) -> dict[str, int]:
         current = int(time.time()) if now is None else now
         cutoff = current - replay_days * 86400
+        expired_operations = """observed_at < ? AND queued_sequence IN (
+            SELECT sequence FROM outbox WHERE delivered_at IS NOT NULL AND delivered_at < ?
+        )"""
         with self.connection:
-            operations = self.connection.execute(
-                """DELETE FROM operations
-                   WHERE observed_at < ? AND queued_sequence IN (
-                       SELECT sequence FROM outbox
-                       WHERE delivered_at IS NOT NULL AND delivered_at < ?
-                   )""",
+            # Old facts carry only a source key, so keep it until discovery can
+            # associate it with the session. Preserve the evidence before deletion.
+            grok_usage = self.connection.execute(
+                f"""SELECT operation_json FROM operations WHERE {expired_operations}
+                    AND instr(operation_json, '"op":"usage_upsert"') > 0
+                    AND instr(operation_json, '"tool":"grok"') > 0""",
                 (cutoff, cutoff),
+            )
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO grok_v1_pruned_usage_sources(source_key) VALUES(?)",
+                ((json.loads(row["operation_json"])["source_key"],) for row in grok_usage),
+            )
+            operations = self.connection.execute(
+                f"DELETE FROM operations WHERE {expired_operations}", (cutoff, cutoff),
             ).rowcount
             outbox = self.connection.execute(
                 "DELETE FROM outbox WHERE delivered_at IS NOT NULL AND delivered_at < ?",
@@ -397,7 +544,7 @@ class ProbeState:
             ).rowcount
         return {"outbox": outbox, "operations": operations}
 
-    def status(self) -> dict[str, int | str | None]:
+    def status(self) -> dict[str, int | str | dict[str, int] | None]:
         row = self.connection.execute(
             """SELECT
                  COUNT(*) AS total,
@@ -407,6 +554,7 @@ class ProbeState:
         ).fetchone()
         return {
             "next_sequence": int(self._metadata("next_sequence", "1")),
+            "grok_v1_withheld": json.loads(self._metadata("grok_v1_withheld", "{}")),
             "outbox_total": int(row["total"] or 0),
             "outbox_pending": int(row["pending"] or 0),
             "oldest_pending_sequence": row["oldest_pending"],
