@@ -31,11 +31,11 @@ assets from the public GitHub Release, verify the archive before extracting,
 then run the bundled installer:
 
 ```sh
-gh release download v0.3.0 --repo AstroQore/vibebar-probe \
-  --pattern 'vibebar-probe-0.3.0-linux-x86_64.tar.gz*'
-sha256sum -c vibebar-probe-0.3.0-linux-x86_64.tar.gz.sha256
-tar -xzf vibebar-probe-0.3.0-linux-x86_64.tar.gz
-cd vibebar-probe-0.3.0-linux-x86_64
+gh release download v0.3.1 --repo AstroQore/vibebar-probe \
+  --pattern 'vibebar-probe-0.3.1-linux-x86_64.tar.gz*'
+sha256sum -c vibebar-probe-0.3.1-linux-x86_64.tar.gz.sha256
+tar -xzf vibebar-probe-0.3.1-linux-x86_64.tar.gz
+cd vibebar-probe-0.3.1-linux-x86_64
 sudo ./install.sh                  # observes /root by default
 # Or: sudo ./install.sh --observe-user example
 ```
