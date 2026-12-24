@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from dataclasses import replace
+from itertools import product
 import json
 import os
 import sqlite3
@@ -12,7 +13,8 @@ from types import SimpleNamespace
 
 from test_probe import proto_field as f
 from vibebar_probe.canonical import canonical_json
-from vibebar_probe.scanner import UsageScanner, _decode_antigravity_turn, opaque_key, validate_state_directory
+from vibebar_probe.scanner import UsageScanner, _decode_antigravity_turn, _observation, opaque_key, validate_state_directory
+from vibebar_probe.models import UsageFact
 from vibebar_probe.state import ProbeState
 from vibebar_probe.v2.local import Local
 from vibebar_probe.v2.usage import validate_hour
@@ -650,6 +652,240 @@ class ParserParityTests(unittest.TestCase):
             "endedAt": "2030-01-01T12:00:00Z",
             "modelUsage": {"grok-4": {"inputTokens": 13, "outputTokens": 4}},
         }])
+
+    def test_v1_grok_ownership_decision_matrix(self):
+        # Expand the table's legacy and existing-pin equivalence classes.
+        legacy_cases = (
+            ("unregistered", "none", True, False),
+            ("unregistered_absent", "none", False, False),
+            ("registered_empty", "empty", True, False),
+            ("registered_usage", "file", True, False),
+            ("nested_registered_usage", "file", True, True),
+            ("retained_direct", "retained", True, False),
+            ("retained_nested", "retained", True, True),
+            ("retained_deleted_direct", "retained", False, False),
+            ("retained_deleted_nested", "retained", False, True),
+            ("pruned_direct", "pruned", True, False),
+            ("pruned_nested", "pruned", True, True),
+            ("pruned_deleted_direct", "pruned", False, False),
+            ("pruned_deleted_nested", "pruned", False, True),
+            ("unverified_deleted_direct", "empty", False, False),
+            ("unverified_deleted_nested", "empty", False, True),
+            ("unindexed_deleted_nested", "orphan", False, True),
+        )
+        unified_cases = ("absent", "empty", "partial", "usage", "duplicate")
+        pins = (None, ("legacy", 0), ("unified", 0), ("legacy", 1), ("unified", 1))
+        sid = "matrix-session"
+        donor = "donor-session"
+        secret = bytes(32)
+        session_key = opaque_key(secret, "grok-v1-session", sid)
+        turn = {
+            "turnId": "matrix-turn", "endedAt": "2030-01-01T12:00:00Z",
+            "modelUsage": {"grok-4": {"inputTokens": 13, "outputTokens": 4}},
+        }
+        for (case, evidence, present, nested), unified, pin in product(legacy_cases, unified_cases, pins):
+            with self.subTest(legacy=case, unified=unified, pin=pin):
+                with tempfile.TemporaryDirectory(dir=self.root) as temp:
+                    home = Path(temp)
+                    config = SimpleNamespace(home_directory=temp, codex_service_tier=None)
+                    path = self._write_grok_v1_legacy_turn(home, ("example/" if nested else "") + sid)
+                    if evidence == "empty":
+                        path.write_text('{"_meta":{"totalTokens":0}}\n', encoding="utf-8")
+                    source = _observation("grok", path, secret)
+                    host = None
+                    if unified != "absent":
+                        turns = {
+                            "empty": [],
+                            "partial": [turn, {**turn, "turnId": "invalid", "modelUsage": []}],
+                            "usage": [turn],
+                            "duplicate": [turn],
+                        }[unified]
+                        host = self._write_grok_host_usage(home, sid, turns)
+                    if unified == "duplicate":
+                        self._write_grok_host_usage(home, donor, [turn])
+
+                    with closing(ProbeState(str(home / "probe.sqlite3"))) as state:
+                        if evidence != "none":
+                            state.register_source(source)
+                        if evidence == "retained":
+                            state.record_facts([UsageFact(
+                                source.source_key, 1, "a" * 43, "grok", "2030-01-01T12:00:00Z",
+                                "2030-01-01T12:00:00Z", None, total_only_tokens=17,
+                            )])
+                        if evidence == "pruned":
+                            state.connection.execute(
+                                "INSERT INTO grok_v1_pruned_usage_sources VALUES(?)", (source.source_key,)
+                            )
+                        if not present:
+                            if nested and evidence != "orphan":
+                                state.index_grok_v1_sources({source.source_key: (session_key, "legacy")}, {})
+                            path.unlink()
+                        if pin is not None:
+                            state.connection.execute(
+                                "INSERT INTO grok_v1_sessions VALUES (?, ?, ?)", (session_key, *pin)
+                            )
+                        state.connection.commit()
+
+                        scanner = UsageScanner(config, secret, state.register_source, state_directory=home)
+                        with (
+                            patch.object(scanner, "_grok_ownership_key",
+                                         side_effect=lambda path, *_: path.parent.name != donor),
+                            patch("vibebar_probe.scanner.logger.warning") as warning,
+                        ):
+                            scan = scanner.scan()
+                        session_facts = [fact for fact in scan.facts
+                                         if fact.grok_v1_owner and fact.grok_v1_owner[0] == session_key]
+                        observed_paths = {Path(item.path).resolve() for item in scan.sources
+                                          if Path(item.path).parent.name == sid}
+
+                        backed = pin[0] if pin and pin[1] else None
+                        durable_legacy = evidence in ("retained", "pruned")
+                        legacy_has_usage = evidence != "empty" and present
+                        blocked = not present and evidence in ("empty", "orphan")
+                        # Weak file evidence is considered when the formats compete.
+                        competing_legacy = durable_legacy or (evidence == "file" and host is not None)
+                        if not present and host is None:
+                            self.assertEqual(observed_paths, set())
+                            self.assertEqual(session_facts, [])
+                            expected_pin = pin
+                        elif backed == "unified" and (competing_legacy or blocked):
+                            self.assertEqual(observed_paths, set())
+                            self.assertEqual(session_facts, [])
+                            self.assertTrue(warning.called)
+                            expected_pin = ("unified", 1)
+                        elif backed == "unified":
+                            self.assertEqual(observed_paths, {host.resolve()} if unified in ("usage", "duplicate") else set())
+                            self.assertEqual([fact.grok_v1_owner[1] for fact in session_facts],
+                                             ["unified"] if unified == "usage" else [])
+                            expected_pin = ("unified", 1)
+                        elif backed == "legacy" or competing_legacy or blocked:
+                            self.assertEqual(observed_paths, {path.resolve()} if present else set())
+                            self.assertEqual([fact.grok_v1_owner[1] for fact in session_facts],
+                                             ["legacy"] if legacy_has_usage else [])
+                            if blocked and backed is None and host is not None:
+                                self.assertTrue(warning.called)
+                            expected_pin = ("legacy", 1) if (
+                                backed == "legacy" or durable_legacy or legacy_has_usage
+                            ) else pin
+                        else:
+                            if unified == "usage" or (unified == "partial" and not present):
+                                self.assertEqual(observed_paths, {host.resolve()})
+                                self.assertEqual([fact.grok_v1_owner[1] for fact in session_facts], ["unified"])
+                                expected_pin = ("unified", 1)
+                            else:
+                                expected_paths = {path.resolve()} if present else set()
+                                if unified == "duplicate" or (unified == "empty" and not present):
+                                    expected_paths.add(host.resolve())
+                                self.assertEqual(observed_paths, expected_paths)
+                                self.assertEqual([fact.grok_v1_owner[1] for fact in session_facts],
+                                                 ["legacy"] if legacy_has_usage else [])
+                                expected_pin = ("legacy", 1) if legacy_has_usage else pin
+                        state.record_facts(scan.facts)
+                        saved = state.connection.execute(
+                            "SELECT kind, fact_backed FROM grok_v1_sessions WHERE session_key = ?",
+                            (session_key,),
+                        ).fetchone()
+                        self.assertEqual(tuple(saved) if saved is not None else None, expected_pin)
+
+    def test_v1_grok_conflicting_legacy_file_does_not_pin_inferred_unified_owner(self):
+        sid = "conflicting-session"
+        legacy = self._write_grok_v1_legacy_turn(self.root, sid)
+        host = self._write_grok_v1_unified_turn(sid)
+        with closing(ProbeState(str(self.root / "probe.sqlite3"))) as state:
+            for path in (legacy, host):
+                state.register_source(_observation("grok", path, bytes(32)))
+            state.record_facts([UsageFact(
+                _observation("grok", host, bytes(32)).source_key, 1, "a" * 43,
+                "grok", "2030-01-01T12:00:00Z", "2030-01-01T12:00:00Z", None,
+                input_tokens=13, output_tokens=4,
+            )])
+            with self.assertLogs("vibebar_probe.scanner", level="WARNING") as diagnostic:
+                scan = self._scan_v1_grok_state(state)
+            self.assertIn("conflict", diagnostic.output[0])
+            self.assertFalse(scan.facts)
+            self.assertFalse(scan.sources)
+            self.assertEqual(state.connection.execute("SELECT COUNT(*) FROM grok_v1_sessions").fetchone()[0], 0)
+
+    def test_v2_grok_ignores_v1_detached_ownership_and_retires_nested_legacy(self):
+        path = self._write_grok_v1_legacy_turn(self.root, "example/v2-owned")
+        with closing(ProbeState(str(self.root / "probe.sqlite3"))) as state:
+            old = self._write_grok_v1_legacy_turn(self.root, "example/detached-old")
+            state.register_source(_observation("grok", old, bytes(32)))
+            old.unlink()
+            host = self._write_grok_v1_unified_turn("v2-owned")
+            old_v1 = self._scan_v1_grok_state(state)
+            self.assertTrue(all(fact.total_only_tokens is not None for fact in old_v1.facts))
+            with patch.object(state, "index_grok_v1_sources", side_effect=AssertionError("v1 lookup in v2")):
+                plan = UsageScanner(self.config, bytes(32), state.register_source,
+                                    v2=True, state_directory=self.root).scan()
+            self.assertEqual([fact.total_only_tokens for fact in plan.facts], [None])
+            self.assertEqual([Path(source.path).resolve() for source in plan.sources], [host.resolve()])
+            self.assertIn(_observation("grok", path, bytes(32)).source_key, plan.sources[0].retires)
+
+    def test_v1_grok_deleted_unindexed_nested_usage_never_switches_to_unified(self):
+        for pruned in (False, True):
+            with self.subTest(pruned=pruned), tempfile.TemporaryDirectory(dir=self.root) as temp:
+                home = Path(temp)
+                config = SimpleNamespace(home_directory=temp, codex_service_tier=None)
+                path = self._write_grok_v1_legacy_turn(home, "example/detached")
+                with closing(ProbeState(str(home / "probe.sqlite3"))) as state:
+                    # Build a pre-upgrade source row without any session index.
+                    source = _observation("grok", path, bytes(32))
+                    state.register_source(source)
+                    if pruned:
+                        state.connection.execute(
+                            "INSERT INTO grok_v1_pruned_usage_sources VALUES(?)", (source.source_key,)
+                        )
+                    else:
+                        state.record_facts([UsageFact(
+                            source.source_key, 1, "a" * 43, "grok", "2030-01-01T12:00:00Z",
+                            "2030-01-01T12:00:00Z", None, total_only_tokens=17,
+                        )])
+                    state.connection.commit()
+                    path.unlink()
+                    self._write_grok_host_usage(home, "detached", [{
+                        "turnId": "detached-turn", "endedAt": "2030-01-01T12:00:00Z",
+                        "modelUsage": {"grok-4": {"inputTokens": 13, "outputTokens": 4}},
+                    }])
+                    scan = UsageScanner(config, bytes(32), state.register_source,
+                                        state_directory=home).scan()
+                    self.assertFalse(scan.facts)
+                    self.assertEqual(scan.incomplete_sources["grok"], 1)
+
+    def test_v1_grok_legacy_precheck_rereads_replaced_or_truncated_file(self):
+        for change, expected, generation in (("replace", [23], 2), ("truncate", [], 2), ("rewrite", [23], 1)):
+            with self.subTest(change=change), tempfile.TemporaryDirectory(dir=self.root) as temp:
+                home = Path(temp)
+                config = SimpleNamespace(home_directory=temp, codex_service_tier=None)
+                path = self._write_grok_v1_legacy_turn(home, "racing-session")
+                with closing(ProbeState(str(home / "probe.sqlite3"))) as state:
+                    state.register_source(_observation("grok", path, bytes(32)))
+                    self._write_grok_host_usage(home, "racing-session", [{
+                        "turnId": "racing-turn", "endedAt": "2030-01-01T12:00:00Z",
+                        "modelUsage": {"grok-4": {"inputTokens": 13, "outputTokens": 4}},
+                    }])
+                    scanner = UsageScanner(config, bytes(32), state.register_source, state_directory=home)
+                    original = scanner._scan_one_grok_legacy_v1
+
+                    def change_after_precheck(*args, **kwargs):
+                        if change == "replace":
+                            replacement = path.with_suffix(".replacement")
+                            replacement.write_text(path.read_text().replace('"totalTokens": 17', '"totalTokens": 23'))
+                            replacement.replace(path)
+                        elif change == "truncate":
+                            path.write_text("")
+                        else:
+                            path.write_text(path.read_text().replace('"totalTokens": 17', '"totalTokens": 23'))
+                        return original(*args, **kwargs)
+
+                    with patch.object(scanner, "_scan_one_grok_legacy_v1", side_effect=change_after_precheck):
+                        scan = scanner.scan()
+                    self.assertEqual([fact.total_only_tokens for fact in scan.facts], expected)
+                    self.assertTrue(all(fact.source_generation == generation for fact in scan.facts))
+                    self.assertEqual(state.connection.execute(
+                        "SELECT generation FROM sources WHERE source_key = ?",
+                        (_observation("grok", path, bytes(32)).source_key,),
+                    ).fetchone()[0], generation)
 
     def test_v1_grok_finds_retained_usage_at_nested_legacy_path(self):
         session_id = "nested-session"

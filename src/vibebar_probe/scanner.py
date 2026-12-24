@@ -489,8 +489,8 @@ def _regular_files(root: Path, name: str | None = None, suffix: str | None = Non
     return sorted(set(found))
 
 
-def _observation(tool: str, path: Path, secret: bytes) -> SourceObservation:
-    stat = path.stat()
+def _observation(tool: str, path: Path, secret: bytes, *, stat=None) -> SourceObservation:
+    stat = path.stat() if stat is None else stat
     return SourceObservation(
         tool=tool,
         path=str(path),
@@ -498,6 +498,17 @@ def _observation(tool: str, path: Path, secret: bytes) -> SourceObservation:
         file_identity=f"{stat.st_dev}:{stat.st_ino}",
         size=stat.st_size,
     )
+
+
+@dataclass(frozen=True)
+class _GrokLegacyRead:
+    signature: tuple[int, int, int, int, int]
+    deltas: list[tuple[str, int, int, str]]
+    incomplete: int
+
+
+def _grok_file_signature(stat: os.stat_result) -> tuple[int, int, int, int, int]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 @dataclass(frozen=True)
@@ -1598,11 +1609,25 @@ class UsageScanner:
                 deltas.append((occurred, offset, delta, model))
         return deltas, int(read.incomplete)
 
+    def _grok_legacy_snapshot(
+        self, path: Path, cached: _GrokLegacyRead | None
+    ) -> tuple[SourceObservation, _GrokLegacyRead]:
+        for _ in range(2):
+            stat = path.stat()
+            source = _observation("grok", path, self.secret, stat=stat)
+            signature = _grok_file_signature(stat)
+            if cached is None or cached.signature != signature:
+                deltas, incomplete = self._read_grok_legacy_v1(path, source)
+                cached = _GrokLegacyRead(signature, deltas, incomplete)
+            if _grok_file_signature(path.stat()) == signature:
+                return source, cached
+        raise OSError("Grok legacy source changed during read")
+
     def _scan_one_grok_legacy_v1(
-        self, path: Path, observed: str, read_result: tuple[list[tuple[str, int, int, str]], int] | None
+        self, path: Path, observed: str, read_result: _GrokLegacyRead | None
     ) -> tuple[list[UsageFact], SourceObservation, int]:
-        source, generation = self._registered("grok", path)
-        deltas, incomplete = read_result if read_result is not None else self._read_grok_legacy_v1(path, source)
+        source, snapshot = self._grok_legacy_snapshot(path, read_result)
+        generation = self.generation(source)
         owner = (opaque_key(self.secret, "grok-v1-session", path.parent.name), "legacy")
         facts = [
             UsageFact(
@@ -1617,33 +1642,106 @@ class UsageScanner:
                 accounting="total_only_estimate",
                 grok_v1_owner=owner,
             )
-            for occurred, offset, delta, model in deltas
+            for occurred, offset, delta, model in snapshot.deltas
         ]
-        return facts, source, incomplete
+        return facts, source, snapshot.incomplete
 
-    def _grok_v1_session_kind(
-        self, session_id: str, root: Path, host_root: Path, legacy_paths: list[Path]
-    ) -> str | None:
+    # Frozen v1 Grok ownership table. Apply rows top to bottom.
+    # "Backed" = committed owner, retained upsert, or evidence saved by prune.
+    # A legacy source may be direct or nested, present or deleted. Its opaque
+    # source-to-session mapping survives deletion. Before that mapping existed,
+    # a detached opaque registration cannot be attributed to a session.
+    #
+    # Existing pin / legacy evidence           Unified input (after deduplication)
+    #                                         absent    empty/partial   usage    all duplicate
+    # backed unified AND legacy evidence       Hold      Hold            Hold     Hold
+    # backed legacy, or mapped legacy upsert   L         L               L        L
+    # backed unified, ambiguous legacy         Hold      Hold            Hold     Hold
+    # backed unified, clear legacy history     U-        U-              U        U-
+    # no backed pin; registered legacy usage   L+        L+              L+       L+
+    # no backed pin; ambiguous registration    ?L        ?L              ?L       ?L
+    # no backed pin; unregistered or no usage   L+        L+/P            U+       L+
+    #
+    # L: select legacy, read it if present, pin using durable evidence.
+    # L+: read legacy if present; pin only with the first committed legacy fact.
+    # U: read unified and retain/restore its backed pin. U-: retain/restore it
+    # without emitting facts. U+: read unified and pin with its first committed fact.
+    # Hold: conflicting evidence; read neither, retain the existing pin, diagnose.
+    # ?L: withhold unified, diagnose ambiguity, read legacy if present and pin
+    # only with a committed fact. P: when no legacy file exists and ownership
+    # is clear, emit valid rows from a partial unified file and pin with a fact.
+    # Empty inputs never create a pin.
+    # Unbacked legacy/unified pins and no pin follow the same evidence rows.
+    # A historical missing/unreadable registration or an unattributed opaque key
+    # is ambiguous. A readable, registered file with no usage is not evidence.
+    # With neither file present, retain all ledger evidence and defer resolution
+    # until a file appears. The matrix test expands registration, direct/nested,
+    # present/deleted, retained/pruned, pin, and unified input variants.
+    def _grok_v1_ownership(
+        self, legacy: list[Path], unified: list[Path], root: Path, host_root: Path
+    ) -> tuple[dict[str, str | None], dict[Path, _GrokLegacyRead]]:
         state = getattr(self.generation, "__self__", None)
-        lookup = getattr(state, "grok_v1_session_kind", None)
-        if not callable(lookup):
-            return None
-        session_key = opaque_key(self.secret, "grok-v1-session", session_id)
-        # Direct paths also identify pre-upgrade sources whose files are gone.
-        legacy_keys = tuple(dict.fromkeys(
-            opaque_key(self.secret, "source", "grok", str(path.resolve()))
-            for path in (
-                *legacy_paths, root / session_id / "updates.jsonl", root / session_id / "events.jsonl"
-            )
-        ))
-        unified_keys = (
-            opaque_key(self.secret, "source", "grok", str((host_root / session_id / "usage.json").resolve())),
-        )
-        return lookup(
-            session_key,
-            legacy_source_keys=legacy_keys,
-            unified_source_keys=unified_keys,
-        )
+        index = getattr(state, "index_grok_v1_sources", None)
+        if not callable(index):
+            return {}, {}
+
+        def source_key(path: Path) -> str:
+            return opaque_key(self.secret, "source", "grok", str(path.resolve()))
+
+        sessions = {
+            path.parent.name: opaque_key(self.secret, "grok-v1-session", path.parent.name)
+            for path in (*legacy, *unified)
+        }
+        paths_by_session: dict[str, list[Path]] = defaultdict(list)
+        discovered = {}
+        for kind, paths in (("legacy", legacy), ("unified", unified)):
+            for path in paths:
+                sid = path.parent.name
+                discovered[source_key(path)] = (sessions[sid], kind)
+                if kind == "legacy":
+                    paths_by_session[sid].append(path)
+        possible = {}
+        for sid, session_key in sessions.items():
+            for filename in ("updates.jsonl", "events.jsonl"):
+                possible[source_key(root / sid / filename)] = (session_key, "legacy")
+            possible[source_key(host_root / sid / "usage.json")] = (session_key, "unified")
+        registered, missing_legacy, unattached = index(discovered, possible)
+
+        # Only preflight legacy files when unified could otherwise compete.
+        unified_sessions = {path.parent.name for path in unified}
+        decisions: dict[str, str | None] = {}
+        snapshots: dict[Path, _GrokLegacyRead] = {}
+        for sid, session_key in sessions.items():
+            backed = state.grok_v1_session_kind(session_key, persist=False)
+            if backed == "conflict":
+                decisions[sid] = backed
+                continue
+            if backed == "legacy":
+                decisions[sid] = state.grok_v1_session_kind(session_key)
+                continue
+            ambiguous = unattached or session_key in missing_legacy
+            legacy_usage = False
+            if sid in unified_sessions:
+                for path in paths_by_session[sid]:
+                    if source_key(path) not in registered:
+                        continue
+                    try:
+                        _, snapshot = self._grok_legacy_snapshot(path, None)
+                    except (OSError, OverflowError, ValueError):
+                        ambiguous = True
+                        continue
+                    snapshots[path] = snapshot
+                    legacy_usage |= bool(snapshot.deltas)
+                    ambiguous |= bool(snapshot.incomplete)
+            if backed == "unified" and (legacy_usage or ambiguous):
+                decisions[sid] = "conflict" if legacy_usage else "hold"
+            elif backed == "unified":
+                decisions[sid] = state.grok_v1_session_kind(session_key)
+            elif legacy_usage:
+                decisions[sid] = "legacy_candidate"
+            else:
+                decisions[sid] = "ambiguous" if ambiguous else None
+        return decisions, snapshots
 
     def _is_retired_v2_source(self, source_key: str) -> bool:
         is_retired = getattr(getattr(self.generation, "__self__", None), "is_retired", None)
@@ -1706,22 +1804,26 @@ class UsageScanner:
             legacy_sessions_on_disk.add(path.parent.name)
         unified_sessions_on_disk = {path.parent.name for path in unified}
 
-        v1_session_kinds: dict[str, str | None] = {}
-        legacy_paths: dict[str, list[Path]] = defaultdict(list)
-        legacy_reads: dict[Path, tuple[list[tuple[str, int, int, str]], int]] = {}
-        if not self.v2:
-            for path in (*legacy_updates, *legacy_events):
-                legacy_paths[path.parent.name].append(path)
-            for sid in sorted(unified_sessions_on_disk | legacy_sessions_on_disk):
-                v1_session_kinds[sid] = self._grok_v1_session_kind(sid, root, host_root, legacy_paths[sid])
-
+        v1_session_kinds, legacy_reads = ({}, {}) if self.v2 else self._grok_v1_ownership(
+            [*legacy_updates, *legacy_events], unified, root, host_root
+        )
         incomplete = 0
+        for decision in v1_session_kinds.values():
+            if decision in ("conflict", "ambiguous", "hold"):
+                incomplete += 1
+                reason = (
+                    "conflicting legacy and unified usage evidence" if decision == "conflict"
+                    else "legacy registration is missing, unreadable, or cannot be associated with a session"
+                )
+                logger.warning("withholding unified Grok v1 usage: %s", reason)
         parsed_unified: dict[Path, tuple[str, list[dict[str, Any]], bool]] = {}
         migrated: set[str] = set()
         for path in unified:
             sid_hint = path.parent.name
-            if not self.v2 and v1_session_kinds.get(sid_hint) == "legacy":
-                # Frozen v1 keeps legacy-pinned sessions on their legacy source.
+            decision = v1_session_kinds.get(sid_hint)
+            if decision in ("conflict", "ambiguous", "hold"):
+                continue
+            if decision in ("legacy", "legacy_candidate"):
                 if sid_hint not in legacy_sessions_on_disk:
                     incomplete += 1
                 continue
@@ -1739,26 +1841,6 @@ class UsageScanner:
                     # Pinned unified source became empty or incomplete; mark incomplete and do not switch.
                     incomplete += 1
                 continue
-            if not self.v2 and file_complete and rows:
-                has_source = getattr(getattr(self.generation, "__self__", None), "has_source", None)
-                # An older pruner may already have erased all usage operations.
-                # Only consider registrations that still yield actual legacy usage.
-                legacy_has_usage = False
-                for legacy_path in legacy_paths[session]:
-                    source_key = opaque_key(self.secret, "source", "grok", str(legacy_path.resolve()))
-                    if not callable(has_source) or not has_source(source_key):
-                        continue
-                    try:
-                        source = _observation("grok", legacy_path, self.secret)
-                        parsed = self._read_grok_legacy_v1(legacy_path, source)
-                    except (OSError, OverflowError, ValueError):
-                        continue
-                    legacy_reads[legacy_path] = parsed
-                    if parsed[0]:
-                        legacy_has_usage = True
-                        break
-                if legacy_has_usage:
-                    continue
             if file_complete and rows:
                 migrated.add(session)
                 parsed_unified[path] = (session, rows, file_complete)
@@ -1776,7 +1858,9 @@ class UsageScanner:
             legacy_key = opaque_key(self.secret, "source", "grok", str(path.resolve()))
             if self.v2 and self._is_retired_v2_source(legacy_key):
                 continue
-            if not self.v2 and v1_session_kinds.get(sid) == "unified":
+            if v1_session_kinds.get(sid) in ("conflict", "hold"):
+                continue
+            if v1_session_kinds.get(sid) == "unified":
                 # Frozen v1 keeps unified-pinned sessions off legacy forever.
                 if sid not in unified_sessions_on_disk:
                     incomplete += 1
@@ -1873,7 +1957,14 @@ class UsageScanner:
                     sources.append(legacy_source)
                 incomplete += legacy_inc
             elif path.parent.name not in v1_unified_with_facts:
-                legacy_facts, legacy_source, legacy_inc = self._scan_one_grok_legacy_v1(path, observed, legacy_reads.get(path))
+                try:
+                    legacy_facts, legacy_source, legacy_inc = self._scan_one_grok_legacy_v1(
+                        path, observed, legacy_reads.get(path)
+                    )
+                except OSError:
+                    incomplete += 1
+                    logger.warning("skipping unreadable or changing Grok v1 legacy source")
+                    continue
                 facts.extend(legacy_facts)
                 sources.append(legacy_source)
                 incomplete += legacy_inc

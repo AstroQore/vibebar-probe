@@ -92,6 +92,14 @@ class ProbeState:
             CREATE TABLE IF NOT EXISTS grok_v1_pruned_usage_sources (
                 source_key TEXT PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS grok_v1_source_sessions (
+                source_key TEXT PRIMARY KEY,
+                session_key TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('legacy', 'unified')),
+                historical INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS grok_v1_source_sessions_session_idx
+                ON grok_v1_source_sessions(session_key);
             CREATE TABLE IF NOT EXISTS grok_v1_sessions (
                 session_key TEXT PRIMARY KEY,
                 kind TEXT NOT NULL CHECK (kind IN ('legacy', 'unified')),
@@ -135,29 +143,65 @@ class ProbeState:
             is not None
         )
 
+    def index_grok_v1_sources(
+        self, discovered: dict[str, tuple[str, str]], possible: dict[str, tuple[str, str]]
+    ) -> tuple[set[str], set[str], bool]:
+        """Keep opaque associations after deletion, and report older ambiguous rows."""
+        with self.connection:
+            registered = {row[0] for row in self.connection.execute(
+                "SELECT source_key FROM sources WHERE tool = 'grok'"
+                " UNION SELECT source_key FROM grok_v1_pruned_usage_sources"
+            )}
+            candidates = {key: possible[key] for key in registered if key in possible}
+            candidates.update(discovered)
+            self.connection.executemany(
+                """INSERT OR IGNORE INTO grok_v1_source_sessions
+                   (source_key, session_key, kind, historical) VALUES (?, ?, ?, ?)""",
+                ((key, session, kind, key in registered) for key, (session, kind) in candidates.items()),
+            )
+            indexed = self.connection.execute(
+                "SELECT source_key, session_key, kind, historical FROM grok_v1_source_sessions"
+            ).fetchall()
+        missing_legacy = {
+            row["session_key"] for row in indexed
+            if row["kind"] == "legacy" and row["historical"] and row["source_key"] not in discovered
+        }
+        unattached = registered - {row["source_key"] for row in indexed}
+        return registered, missing_legacy, bool(unattached)
+
     def grok_v1_session_kind(
         self,
         session_key: str,
         *,
         legacy_source_keys: tuple[str, ...] = (),
         unified_source_keys: tuple[str, ...] = (),
+        persist: bool = True,
     ) -> str | None:
         row = self.connection.execute(
             "SELECT kind, fact_backed FROM grok_v1_sessions WHERE session_key = ?",
             (session_key,),
         ).fetchone()
-        if row is not None and row["fact_backed"]:
-            return str(row["kind"])
-
-        source_keys = {"legacy": legacy_source_keys, "unified": unified_source_keys}
-        # Preserve the previous choice if a retained usage operation verifies it.
-        kinds = ("legacy", "unified")
-        if row is not None and row["kind"] == "unified":
-            kinds = ("unified", "legacy")
-        for kind in kinds:
-            if any(self._has_source_usage(key) for key in source_keys[kind]):
+        backed = str(row["kind"]) if row is not None and row["fact_backed"] else None
+        keys = {"legacy": list(legacy_source_keys), "unified": list(unified_source_keys)}
+        for indexed in self.connection.execute(
+            "SELECT source_key, kind FROM grok_v1_source_sessions WHERE session_key = ?",
+            (session_key,),
+        ):
+            keys[indexed["kind"]].append(indexed["source_key"])
+        proved = {
+            kind for kind, sources in keys.items()
+            if kind == backed or any(self._has_source_usage(key) for key in sources)
+        }
+        if len(proved) > 1:
+            return "conflict"
+        if backed:
+            return backed
+        if proved:
+            kind = proved.pop()
+            if persist:
                 with self.connection:
                     return self._record_grok_v1_owner(session_key, kind)
+            return kind
         return None
 
     def _record_grok_v1_owner(self, session_key: str, kind: str) -> str:
