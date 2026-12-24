@@ -77,9 +77,13 @@ warn_legacy_rollback() {
       ;;
   esac
 }
-migrate_observed_home_dropin() {
+warn_custom_observed_home_dropin() {
+  echo "Unrecognized observed-home drop-in $1; add BindReadOnlyPaths=-<observed-home>/.grok/agent-host/sessions under [Service] using the actual observed home path." >&2
+}
+
+observed_home_dropin_needs_migration() {
   local dropin="$1"
-  [[ -f "$dropin" ]] || return 0
+  [[ -f "$dropin" ]] || return 1
 
   local observe_home=""
   local has_target=false
@@ -97,7 +101,7 @@ migrate_observed_home_dropin() {
         ;;
       BindReadOnlyPaths=*)
         [[ "$saw_section" == true ]] || {
-          echo "unrecognized observed-home drop-in; refusing to rewrite $dropin" >&2
+          warn_custom_observed_home_dropin "$dropin"
           return 1
         }
         path="${line#BindReadOnlyPaths=}"
@@ -122,29 +126,34 @@ migrate_observed_home_dropin() {
           fi
         done
         if [[ -z "$prefix" || ! "$prefix" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
-          echo "unrecognized observed-home drop-in; refusing to rewrite $dropin" >&2
+          warn_custom_observed_home_dropin "$dropin"
           return 1
         fi
         if [[ -n "$observe_home" && "$observe_home" != "$prefix" ]]; then
-          echo "unrecognized observed-home drop-in; refusing to rewrite $dropin" >&2
+          warn_custom_observed_home_dropin "$dropin"
           return 1
         fi
         observe_home="$prefix"
         ;;
       *)
-        echo "unrecognized observed-home drop-in; refusing to rewrite $dropin" >&2
+        warn_custom_observed_home_dropin "$dropin"
         return 1
         ;;
     esac
   done < "$dropin"
 
   if [[ -z "$observe_home" ]]; then
-    echo "unrecognized observed-home drop-in; refusing to rewrite $dropin" >&2
+    warn_custom_observed_home_dropin "$dropin"
     return 1
   fi
-  if [[ "$has_target" == true ]]; then
-    return 0
-  fi
+  [[ "$has_target" == false ]] || return 1
+  printf '%s\n' "$observe_home"
+}
+
+migrate_observed_home_dropin() {
+  local dropin="$1"
+  local observe_home
+  observe_home="$(observed_home_dropin_needs_migration "$dropin")" || return 0
 
   local temporary
   temporary="$(mktemp)" || return 1
@@ -156,64 +165,6 @@ migrate_observed_home_dropin() {
   fi
   rm -f "$temporary" || true
   echo "Updated observed-home drop-in: $dropin"
-}
-observed_home_dropin_needs_migration() {
-  local dropin="$1"
-  [[ -f "$dropin" ]] || return 1
-
-  local observe_home=""
-  local has_target=false
-  local saw_section=false
-  local line path prefix rest
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    case "$line" in
-      ""|\#*)
-        continue
-        ;;
-      "[Service]")
-        saw_section=true
-        continue
-        ;;
-      BindReadOnlyPaths=*)
-        [[ "$saw_section" == true ]] || return 0
-        path="${line#BindReadOnlyPaths=}"
-        path="${path#-}"
-        prefix=""
-        for rest in \
-          /.codex/sessions \
-          /.codex/archived_sessions \
-          /.claude/projects \
-          /.config/claude/projects \
-          /.gemini/antigravity/conversations \
-          /.gemini/antigravity-cli/conversations \
-          /.gemini/antigravity-ide/conversations \
-          /.grok/sessions \
-          /.grok/agent-host/sessions; do
-          if [[ "$path" == *"$rest" ]]; then
-            prefix="${path%"$rest"}"
-            if [[ "$rest" == "/.grok/agent-host/sessions" ]]; then
-              has_target=true
-            fi
-            break
-          fi
-        done
-        if [[ -z "$prefix" || ! "$prefix" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
-          return 0
-        fi
-        if [[ -n "$observe_home" && "$observe_home" != "$prefix" ]]; then
-          return 0
-        fi
-        observe_home="$prefix"
-        ;;
-      *)
-        return 0
-        ;;
-    esac
-  done < "$dropin"
-
-  [[ -n "$observe_home" && "$has_target" == true ]] && return 1
-  return 0
 }
 warn_legacy_rollback "$version"
 expected="$(awk '$2 == "vibebar-probe" { print $1 }' "$checksums")"
@@ -249,12 +200,20 @@ if [[ -e "$current_link" && ! -L "$current_link" ]]; then
   echo "$current_link exists but is not a symlink; refusing to overwrite it" >&2
   exit 1
 fi
+migrate_default_observed=false
+migrate_template_observed=false
+if observed_home_dropin_needs_migration "$default_observed" >/dev/null; then
+  migrate_default_observed=true
+fi
+if observed_home_dropin_needs_migration "$template_observed" >/dev/null; then
+  migrate_template_observed=true
+fi
+
 previous=""
 if [[ -L "$current_link" ]]; then
   previous="$(readlink "$current_link")"
   if [[ "$previous" == "$release_dir" ]] \
-     && ! observed_home_dropin_needs_migration "$default_observed" \
-     && ! observed_home_dropin_needs_migration "$template_observed"; then
+     && [[ "$migrate_default_observed" == false && "$migrate_template_observed" == false ]]; then
     echo "VibeBar Probe $version is already current"
     exit 0
   fi
@@ -348,8 +307,8 @@ if ! install -m 0644 "$bundle_dir/systemd/vibebar-probe.service" \
         "$default_runtime" "/usr/bin/python3 -m vibebar_probe.cli run" \
    || ! "$bundle_dir/migrate-legacy-dropin.sh" \
         "$template_runtime" "/usr/bin/python3 -m vibebar_probe.cli --profile %i run" \
-   || ! migrate_observed_home_dropin "$default_observed" \
-   || ! migrate_observed_home_dropin "$template_observed" \
+   || { [[ "$migrate_default_observed" == true ]] && ! migrate_observed_home_dropin "$default_observed"; } \
+   || { [[ "$migrate_template_observed" == true ]] && ! migrate_observed_home_dropin "$template_observed"; } \
    || ! systemctl daemon-reload; then
   restore_unit_files || true
   for unit in "${active_units[@]}"; do systemctl start "$unit" || true; done

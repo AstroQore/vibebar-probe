@@ -55,7 +55,9 @@ legacy_warning="$(bash -c "$warn_function"$'\n''warn_legacy_rollback "$1"' _ 0.2
 current_warning="$(bash -c "$warn_function"$'\n''warn_legacy_rollback "$1"' _ 0.3.0 2>&1)"
 [[ -z "$current_warning" ]]
 
-observed_function="$(sed -n '/^migrate_observed_home_dropin() {/,/^}/p' "$root/scripts/update.sh")"
+observed_function="$(sed -n -e '/^warn_custom_observed_home_dropin() {/,/^}/p' \
+  -e '/^observed_home_dropin_needs_migration() {/,/^}/p' \
+  -e '/^migrate_observed_home_dropin() {/,/^}/p' "$root/scripts/update.sh")"
 [[ -n "$observed_function" ]]
 
 observed_dropin="$temporary/10-observed-home.conf"
@@ -79,20 +81,17 @@ bash -c "set -euo pipefail"$'\n'"$observed_function"$'\n''migrate_observed_home_
 cmp "$observed_dropin.after" "$observed_dropin"
 [[ "$(grep -Fxc 'BindReadOnlyPaths=-/home/example/.grok/agent-host/sessions' "$observed_dropin")" -eq 1 ]]
 
-# Unrecognized custom drop-in is refused without rewriting.
+# Unrecognized custom drop-in is skipped without rewriting.
 custom_observed="$temporary/custom-observed-home.conf"
 cat > "$custom_observed" <<'EOF'
 [Service]
 BindReadOnlyPaths=-/srv/custom/location
 EOF
 cp "$custom_observed" "$custom_observed.before"
-if bash -c "set -euo pipefail"$'\n'"$observed_function"$'\n''migrate_observed_home_dropin "$1"' _ "$custom_observed"; then
-  echo "unrecognized observed-home drop-in was accepted" >&2
-  exit 1
-fi
+bash -c "set -euo pipefail"$'\n'"$observed_function"$'\n''migrate_observed_home_dropin "$1"' _ "$custom_observed"
 cmp "$custom_observed.before" "$custom_observed"
 
-# Mixed home prefixes are refused without rewriting.
+# Mixed home prefixes are skipped without rewriting.
 mixed_observed="$temporary/mixed-observed-home.conf"
 cat > "$mixed_observed" <<'EOF'
 [Service]
@@ -100,10 +99,7 @@ BindReadOnlyPaths=-/home/alice/.grok/sessions
 BindReadOnlyPaths=-/home/bob/.codex/sessions
 EOF
 cp "$mixed_observed" "$mixed_observed.before"
-if bash -c "set -euo pipefail"$'\n'"$observed_function"$'\n''migrate_observed_home_dropin "$1"' _ "$mixed_observed"; then
-  echo "mixed observed-home drop-in was accepted" >&2
-  exit 1
-fi
+bash -c "set -euo pipefail"$'\n'"$observed_function"$'\n''migrate_observed_home_dropin "$1"' _ "$mixed_observed"
 cmp "$mixed_observed.before" "$mixed_observed"
 
 # Injected install failure inside an `if !` call (where errexit is disabled)
@@ -255,6 +251,27 @@ second_out="$sandbox/second.out"
 PATH="$fake_bin:$PATH" bash "$bundle/update.sh" --bundle "$bundle" > "$second_out" 2>&1
 grep -Fq 'VibeBar Probe 0.3.0 is already current' "$second_out"
 ! grep -Fq 'start vibebar-probe.service' "$systemctl_log"
+
+test_same_release_skips_unrecognized_observed_home_dropin() {
+  local dropin="$sandbox/etc/systemd/system/vibebar-probe.service.d/10-observed-home.conf"
+  local output="$sandbox/custom-rerun.out"
+  cat > "$dropin" <<'EOF'
+[Service]
+BindReadOnlyPaths=-/home/example/.grok/sessions
+Environment=EXAMPLE=1
+EOF
+  cp "$dropin" "$sandbox/custom-dropin.expected"
+  : > "$systemctl_log"
+  if ! PATH="$fake_bin:$PATH" bash "$bundle/update.sh" --bundle "$bundle" > "$output" 2>&1; then
+    cat "$output" >&2
+    return 1
+  fi
+  grep -Fq 'VibeBar Probe 0.3.0 is already current' "$output"
+  [[ "$(grep -Fc 'BindReadOnlyPaths=-<observed-home>/.grok/agent-host/sessions' "$output")" == 1 ]]
+  [[ ! -s "$systemctl_log" ]]
+  cmp "$dropin" "$sandbox/custom-dropin.expected"
+}
+test_same_release_skips_unrecognized_observed_home_dropin
 
 # Installed vibebar-probe-update must delegate to the bundle's verified update.sh.
 delegate_bundle="$sandbox/delegate-bundle"
