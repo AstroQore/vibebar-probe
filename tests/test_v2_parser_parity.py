@@ -1,6 +1,7 @@
 """Synthetic parity fixtures for the v2 usage projection."""
 
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from io import StringIO
 from dataclasses import replace
 from itertools import product
 import json
@@ -12,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from test_probe import proto_field as f
+from vibebar_probe import cli
 from vibebar_probe.canonical import canonical_json
 from vibebar_probe.scanner import UsageScanner, _decode_antigravity_turn, _observation, opaque_key, validate_state_directory
 from vibebar_probe.models import UsageFact
@@ -250,7 +252,7 @@ class ParserParityTests(unittest.TestCase):
             ],
             extra={"summary": {"prompt": secret_prompt, "token": secret_token}},
         )
-        # Sibling files that must never be read or serialized.
+        # Sibling content that must never be serialized.
         session_dir = self.root / ".grok/agent-host/sessions" / session_id
         (session_dir / "session.sqlite").write_bytes(b"not-a-valid-sqlite-" + secret_prompt.encode())
         (session_dir / "meta.json").write_text(
@@ -653,6 +655,106 @@ class ParserParityTests(unittest.TestCase):
             "modelUsage": {"grok-4": {"inputTokens": 13, "outputTokens": 4}},
         }])
 
+    def _register_detached_grok_source(self, state, evidence, observed_at=EPOCH):
+        legacy = self._write_grok_v1_legacy_turn(self.root, "example/detached-legacy")
+        source = _observation("grok", legacy, bytes(32))
+        state.register_source(source, observed_at=observed_at)
+        if evidence == "retained":
+            state.record_facts([UsageFact(
+                source.source_key, 1, "a" * 43, "grok", "2030-01-01T12:00:00Z",
+                "2030-01-01T12:00:00Z", None, total_only_tokens=17,
+            )])
+        elif evidence == "pruned":
+            with state.connection:
+                state.connection.execute(
+                    "INSERT INTO grok_v1_pruned_usage_sources VALUES(?)", (source.source_key,)
+                )
+        legacy.unlink()
+
+    def test_v1_grok_detached_usage_allows_unrelated_newer_unified_sessions(self):
+        for evidence in ("retained", "pruned"):
+            with self.subTest(evidence=evidence), closing(ProbeState(str(self.root / (evidence + ".sqlite3")))) as state:
+                self._register_detached_grok_source(state, evidence)
+                for sid, ended in (
+                    ("before", "2030-01-01T11:59:59Z"),
+                    ("equal", "2030-01-01T12:00:00Z"),
+                    ("after", "2030-01-01T12:00:00.001Z"),
+                    ("meta-earlier", "2030-01-01T12:05:00Z"),
+                    ("usage-root-earlier", "2030-01-01T12:05:00Z"),
+                ):
+                    extra = {"createdAt": "2030-01-01T11:00:00Z"} if sid == "usage-root-earlier" else None
+                    path = self._write_grok_host_usage(self.root, sid, [{
+                        "turnId": sid + "-turn", "endedAt": ended,
+                        "modelUsage": {"grok-4": {"inputTokens": 13}},
+                    }], extra=extra)
+                    if sid == "meta-earlier":
+                        path.with_name("meta.json").write_text(
+                            json.dumps({"sessionId": sid, "createdAt": "2030-01-01T11:00:00Z"}),
+                            encoding="utf-8",
+                        )
+                self._write_grok_host_usage(self.root, "no-time", [])
+                scan = self._scan_v1_grok_state(state)
+                self.assertEqual([fact.grok_v1_owner for fact in scan.facts], [
+                    (opaque_key(bytes(32), "grok-v1-session", "after"), "unified"),
+                ])
+                self.assertEqual(
+                    scan.grok_v1_withheld,
+                    {"unattached_legacy_possible_match": 4, "unattached_legacy_unknown_creation": 1},
+                )
+
+    def test_v1_grok_detached_usage_does_not_interrupt_fact_backed_owners(self):
+        self._write_grok_v1_legacy_turn(self.root, "already-legacy")
+        self._write_grok_v1_unified_turn("already-unified")
+        with closing(ProbeState(str(self.root / "probe.sqlite3"))) as state:
+            self.assertEqual(state.record_facts(self._scan_v1_grok_state(state).facts), 2)
+            self._register_detached_grok_source(state, "retained")
+            scan = self._scan_v1_grok_state(state)
+            self.assertCountEqual([fact.grok_v1_owner[1] for fact in scan.facts], ["legacy", "unified"])
+            self.assertEqual(scan.incomplete_sources["grok"], 0)
+
+    def test_v1_grok_detached_registration_without_usage_does_not_block_unified(self):
+        self._write_grok_v1_unified_turn("unrelated")
+        with closing(ProbeState(str(self.root / "probe.sqlite3"))) as state:
+            self._register_detached_grok_source(state, None)
+            scan = self._scan_v1_grok_state(state)
+            self.assertEqual([fact.grok_v1_owner[1] for fact in scan.facts], ["unified"])
+            self.assertEqual(scan.incomplete_sources["grok"], 0)
+
+    def test_v1_grok_status_reports_withheld_counts_and_clears_after_scan(self):
+        db_path = str(self.root / "probe.sqlite3")
+        path = self._write_grok_v1_unified_turn("private-synthetic-session")
+        args = SimpleNamespace(command="status", state=db_path,
+                               config=str(self.root / "config.json"), identity="unused")
+        self.config.replay_days = 14
+        self.config.core_epoch = 1
+
+        def status():
+            output = StringIO()
+            with patch.object(cli, "parse_arguments", return_value=args), redirect_stdout(output):
+                cli.main()
+            return json.loads(output.getvalue())
+
+        with closing(ProbeState(db_path)) as state:
+            self._register_detached_grok_source(state, "pruned")
+            with (
+                patch.object(cli, "load_identity", return_value=SimpleNamespace(identifier_secret=bytes(32))),
+                patch.object(state, "enqueue", return_value=None),
+                self.assertLogs("vibebar_probe.scanner", level="WARNING") as diagnostic,
+            ):
+                cli._cycle(self.config, args.identity, state)
+            self.assertEqual(status()["grok_v1_withheld"], {"unattached_legacy_possible_match": 1})
+            self.assertEqual(len(diagnostic.output), 1)
+            self.assertIn("unattached_legacy_possible_match", diagnostic.output[0])
+            self.assertNotIn(path.parent.name, diagnostic.output[0])
+            self.assertNotIn(str(self.root), diagnostic.output[0])
+            path.unlink()
+            with (
+                patch.object(cli, "load_identity", return_value=SimpleNamespace(identifier_secret=bytes(32))),
+                patch.object(state, "enqueue", return_value=None),
+            ):
+                cli._cycle(self.config, args.identity, state)
+            self.assertEqual(status()["grok_v1_withheld"], {})
+
     def test_v1_grok_ownership_decision_matrix(self):
         # Expand the table's legacy and existing-pin equivalence classes.
         legacy_cases = (
@@ -706,13 +808,13 @@ class ParserParityTests(unittest.TestCase):
 
                     with closing(ProbeState(str(home / "probe.sqlite3"))) as state:
                         if evidence != "none":
-                            state.register_source(source)
+                            state.register_source(source, observed_at=EPOCH)
                         if evidence == "retained":
                             state.record_facts([UsageFact(
                                 source.source_key, 1, "a" * 43, "grok", "2030-01-01T12:00:00Z",
                                 "2030-01-01T12:00:00Z", None, total_only_tokens=17,
                             )])
-                        if evidence == "pruned":
+                        if evidence in ("pruned", "orphan"):
                             state.connection.execute(
                                 "INSERT INTO grok_v1_pruned_usage_sources VALUES(?)", (source.source_key,)
                             )
@@ -720,6 +822,11 @@ class ParserParityTests(unittest.TestCase):
                             if nested and evidence != "orphan":
                                 state.index_grok_v1_sources({source.source_key: (session_key, "legacy")}, {})
                             path.unlink()
+                        if unified == "duplicate":
+                            state.connection.execute(
+                                "INSERT INTO grok_v1_sessions VALUES (?, 'unified', 1)",
+                                (opaque_key(secret, "grok-v1-session", donor),),
+                            )
                         if pin is not None:
                             state.connection.execute(
                                 "INSERT INTO grok_v1_sessions VALUES (?, ?, ?)", (session_key, *pin)
@@ -741,7 +848,7 @@ class ParserParityTests(unittest.TestCase):
                         backed = pin[0] if pin and pin[1] else None
                         durable_legacy = evidence in ("retained", "pruned")
                         legacy_has_usage = evidence != "empty" and present
-                        blocked = not present and evidence in ("empty", "orphan")
+                        blocked = not present and (evidence == "empty" or (evidence == "orphan" and backed is None))
                         # Weak file evidence is considered when the formats compete.
                         competing_legacy = durable_legacy or (evidence == "file" and host is not None)
                         if not present and host is None:
@@ -810,7 +917,12 @@ class ParserParityTests(unittest.TestCase):
         path = self._write_grok_v1_legacy_turn(self.root, "example/v2-owned")
         with closing(ProbeState(str(self.root / "probe.sqlite3"))) as state:
             old = self._write_grok_v1_legacy_turn(self.root, "example/detached-old")
-            state.register_source(_observation("grok", old, bytes(32)))
+            source = _observation("grok", old, bytes(32))
+            state.register_source(source, observed_at=EPOCH)
+            with state.connection:
+                state.connection.execute(
+                    "INSERT INTO grok_v1_pruned_usage_sources VALUES(?)", (source.source_key,)
+                )
             old.unlink()
             host = self._write_grok_v1_unified_turn("v2-owned")
             old_v1 = self._scan_v1_grok_state(state)
@@ -831,7 +943,7 @@ class ParserParityTests(unittest.TestCase):
                 with closing(ProbeState(str(home / "probe.sqlite3"))) as state:
                     # Build a pre-upgrade source row without any session index.
                     source = _observation("grok", path, bytes(32))
-                    state.register_source(source)
+                    state.register_source(source, observed_at=EPOCH)
                     if pruned:
                         state.connection.execute(
                             "INSERT INTO grok_v1_pruned_usage_sources VALUES(?)", (source.source_key,)

@@ -823,6 +823,7 @@ class UsageScanner:
         self.truncated_fields = 0
         self.inherited_events = 0
         self.incomplete_sources = {}
+        self.grok_v1_withheld: Counter[str] = Counter()
         self.omitted_total_only = 0
         self.oversized_non_usage = 0
         facts: list[UsageFact] = []
@@ -855,7 +856,8 @@ class UsageScanner:
                 sources.extend(tool_sources)
                 statuses[tool] = "error" if self.incomplete_sources.get(tool) else status
         return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events, self.truncated_fields, self.inherited_events, self.incomplete_sources, self.omitted_total_only, self.oversized_non_usage,
-                          self.scan_guard.counts() if self.scan_guard else {})
+                          self.scan_guard.counts() if self.scan_guard else {},
+                          dict(self.grok_v1_withheld))
 
     def _usage_rows(self, path, tool, read):
         markers = USAGE_MARKERS[tool]
@@ -1411,16 +1413,17 @@ class UsageScanner:
             stamp = float("inf")
         return stamp, str(path)
 
-    def _parse_grok_host_usage_raw(self, path: Path) -> tuple[str, list[dict[str, Any]], bool]:
+    @staticmethod
+    def _read_grok_host_json(path: Path, byte_limit: int) -> dict[str, Any]:
         descriptor = _open_regular(path)
         if descriptor is None:
             raise ParserError("source unreadable")
         try:
-            if os.fstat(descriptor).st_size > MAX_GROK_HOST_USAGE_BYTES:
+            if os.fstat(descriptor).st_size > byte_limit:
                 os.close(descriptor)
                 raise ParserError("oversized Grok host usage")
             with os.fdopen(descriptor, "rb") as handle:
-                raw = handle.read(MAX_GROK_HOST_USAGE_BYTES + 1)
+                raw = handle.read(byte_limit + 1)
         except ParserError:
             raise
         except OSError as error:
@@ -1429,7 +1432,7 @@ class UsageScanner:
             except OSError:
                 pass
             raise ParserError("source unreadable") from error
-        if len(raw) > MAX_GROK_HOST_USAGE_BYTES:
+        if len(raw) > byte_limit:
             raise ParserError("oversized Grok host usage")
         try:
             root = json.loads(raw)
@@ -1437,6 +1440,45 @@ class UsageScanner:
             raise ParserError("invalid Grok host usage") from error
         if not isinstance(root, dict):
             raise ParserError("invalid Grok host usage root")
+        return root
+
+    def _grok_host_creation_time(self, path: Path) -> datetime | None:
+        # Only these clock fields are used; sibling metadata is bounded and
+        # never consulted by v2 or when there is no unmatched usage evidence.
+        def times(record: dict[str, Any], fields: tuple[str, ...]):
+            for field in fields:
+                value = record.get(field)
+                if isinstance(value, str):
+                    try:
+                        parsed = _iso_datetime(value)
+                    except ValueError:
+                        continue
+                    if parsed.tzinfo is not None:
+                        yield parsed
+
+        session_fields = ("createdAt", "created_at", "startedAt", "started_at")
+        earliest = None
+        for document, limit in ((path.with_name("meta.json"), 1024 * 1024), (path, MAX_GROK_HOST_USAGE_BYTES)):
+            try:
+                root = self._read_grok_host_json(document, limit)
+            except ParserError:
+                continue
+            if root.get("sessionId", path.parent.name) != path.parent.name:
+                continue
+            for when in times(root, session_fields):
+                if earliest is None or when < earliest:
+                    earliest = when
+            turns = root.get("turns")
+            if document == path and isinstance(turns, list):
+                for turn in turns:
+                    if isinstance(turn, dict):
+                        for when in times(turn, (*session_fields, "endedAt")):
+                            if earliest is None or when < earliest:
+                                earliest = when
+        return earliest
+
+    def _parse_grok_host_usage_raw(self, path: Path) -> tuple[str, list[dict[str, Any]], bool]:
+        root = self._read_grok_host_json(path, MAX_GROK_HOST_USAGE_BYTES)
         session = root.get("sessionId")
         if not isinstance(session, str) or session != path.parent.name or not self._valid_event_text(session):
             raise ParserError("Grok host usage sessionId mismatch")
@@ -1656,10 +1698,11 @@ class UsageScanner:
     #                                         absent    empty/partial   usage    all duplicate
     # backed unified AND legacy evidence       Hold      Hold            Hold     Hold
     # backed legacy, or mapped legacy upsert   L         L               L        L
-    # backed unified, ambiguous legacy         Hold      Hold            Hold     Hold
+    # backed unified, ambiguous linked legacy  Hold      Hold            Hold     Hold
     # backed unified, clear legacy history     U-        U-              U        U-
     # no backed pin; registered legacy usage   L+        L+              L+       L+
-    # no backed pin; ambiguous registration    ?L        ?L              ?L       ?L
+    # no backed pin; ambiguous linked legacy   ?L        ?L              ?L       ?L
+    # no backed pin; possible unmatched usage  L+        ?L              ?L       ?L
     # no backed pin; unregistered or no usage   L+        L+/P            U+       L+
     #
     # L: select legacy, read it if present, pin using durable evidence.
@@ -1672,8 +1715,11 @@ class UsageScanner:
     # is clear, emit valid rows from a partial unified file and pin with a fact.
     # Empty inputs never create a pin.
     # Unbacked legacy/unified pins and no pin follow the same evidence rows.
-    # A historical missing/unreadable registration or an unattributed opaque key
-    # is ambiguous. A readable, registered file with no usage is not evidence.
+    # A historical missing/unreadable linked registration is ambiguous. For
+    # unmatched keys, require retained/pruned usage. Only unowned unified sessions
+    # with no creation clock or one at/before the last source observation can
+    # match; newer sessions follow the clear row. Backed pins ignore unmatched
+    # keys. Bare unmatched registrations never withhold another session.
     # With neither file present, retain all ledger evidence and defer resolution
     # until a file appears. The matrix test expands registration, direct/nested,
     # present/deleted, retained/pruned, pin, and unified input variants.
@@ -1705,10 +1751,10 @@ class UsageScanner:
             for filename in ("updates.jsonl", "events.jsonl"):
                 possible[source_key(root / sid / filename)] = (session_key, "legacy")
             possible[source_key(host_root / sid / "usage.json")] = (session_key, "unified")
-        registered, missing_legacy, unattached = index(discovered, possible)
+        registered, missing_legacy, unmatched_cutoff = index(discovered, possible)
 
         # Only preflight legacy files when unified could otherwise compete.
-        unified_sessions = {path.parent.name for path in unified}
+        unified_by_session = {path.parent.name: path for path in unified}
         decisions: dict[str, str | None] = {}
         snapshots: dict[Path, _GrokLegacyRead] = {}
         for sid, session_key in sessions.items():
@@ -1719,9 +1765,9 @@ class UsageScanner:
             if backed == "legacy":
                 decisions[sid] = state.grok_v1_session_kind(session_key)
                 continue
-            ambiguous = unattached or session_key in missing_legacy
+            ambiguous = session_key in missing_legacy
             legacy_usage = False
-            if sid in unified_sessions:
+            if sid in unified_by_session:
                 for path in paths_by_session[sid]:
                     if source_key(path) not in registered:
                         continue
@@ -1739,8 +1785,14 @@ class UsageScanner:
                 decisions[sid] = state.grok_v1_session_kind(session_key)
             elif legacy_usage:
                 decisions[sid] = "legacy_candidate"
-            else:
-                decisions[sid] = "ambiguous" if ambiguous else None
+            elif ambiguous:
+                decisions[sid] = "ambiguous"
+            elif unmatched_cutoff is not None and sid in unified_by_session:
+                created = self._grok_host_creation_time(unified_by_session[sid])
+                if created is None:
+                    decisions[sid] = "unattached_legacy_unknown_creation"
+                elif created.timestamp() <= unmatched_cutoff:
+                    decisions[sid] = "unattached_legacy_possible_match"
         return decisions, snapshots
 
     def _is_retired_v2_source(self, source_key: str) -> bool:
@@ -1807,21 +1859,26 @@ class UsageScanner:
         v1_session_kinds, legacy_reads = ({}, {}) if self.v2 else self._grok_v1_ownership(
             [*legacy_updates, *legacy_events], unified, root, host_root
         )
+        reasons = {
+            "conflict": "conflicting_usage_evidence",
+            "ambiguous": "linked_legacy_registration_unavailable",
+            "hold": "linked_legacy_registration_unavailable",
+            "unattached_legacy_possible_match": "unattached_legacy_possible_match",
+            "unattached_legacy_unknown_creation": "unattached_legacy_unknown_creation",
+        }
         incomplete = 0
         for decision in v1_session_kinds.values():
-            if decision in ("conflict", "ambiguous", "hold"):
+            if decision in reasons:
                 incomplete += 1
-                reason = (
-                    "conflicting legacy and unified usage evidence" if decision == "conflict"
-                    else "legacy registration is missing, unreadable, or cannot be associated with a session"
-                )
+                reason = reasons[decision]
+                self.grok_v1_withheld[reason] += 1
                 logger.warning("withholding unified Grok v1 usage: %s", reason)
         parsed_unified: dict[Path, tuple[str, list[dict[str, Any]], bool]] = {}
         migrated: set[str] = set()
         for path in unified:
             sid_hint = path.parent.name
             decision = v1_session_kinds.get(sid_hint)
-            if decision in ("conflict", "ambiguous", "hold"):
+            if decision in reasons:
                 continue
             if decision in ("legacy", "legacy_candidate"):
                 if sid_hint not in legacy_sessions_on_disk:

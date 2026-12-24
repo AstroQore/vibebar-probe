@@ -145,13 +145,16 @@ class ProbeState:
 
     def index_grok_v1_sources(
         self, discovered: dict[str, tuple[str, str]], possible: dict[str, tuple[str, str]]
-    ) -> tuple[set[str], set[str], bool]:
-        """Keep opaque associations after deletion, and report older ambiguous rows."""
+    ) -> tuple[set[str], set[str], int | float | None]:
+        """Return registered keys, missing known legacy sessions, and the latest unmatched usage cutoff."""
         with self.connection:
-            registered = {row[0] for row in self.connection.execute(
-                "SELECT source_key FROM sources WHERE tool = 'grok'"
-                " UNION SELECT source_key FROM grok_v1_pruned_usage_sources"
-            )}
+            last_observed = dict(self.connection.execute(
+                "SELECT source_key, observed_at FROM sources WHERE tool = 'grok'"
+            ))
+            registered = set(last_observed)
+            registered.update(row[0] for row in self.connection.execute(
+                "SELECT source_key FROM grok_v1_pruned_usage_sources"
+            ))
             candidates = {key: possible[key] for key in registered if key in possible}
             candidates.update(discovered)
             self.connection.executemany(
@@ -167,7 +170,13 @@ class ProbeState:
             if row["kind"] == "legacy" and row["historical"] and row["source_key"] not in discovered
         }
         unattached = registered - {row["source_key"] for row in indexed}
-        return registered, missing_legacy, bool(unattached)
+        # Without an observation clock for a surviving prune marker, no date
+        # rules it out. Bare registrations and source resets are not evidence.
+        cutoff = max(
+            (last_observed.get(key, float("inf")) for key in unattached if self._has_source_usage(key)),
+            default=None,
+        )
+        return registered, missing_legacy, cutoff
 
     def grok_v1_session_kind(
         self,
@@ -535,7 +544,7 @@ class ProbeState:
             ).rowcount
         return {"outbox": outbox, "operations": operations}
 
-    def status(self) -> dict[str, int | str | None]:
+    def status(self) -> dict[str, int | str | dict[str, int] | None]:
         row = self.connection.execute(
             """SELECT
                  COUNT(*) AS total,
@@ -545,6 +554,7 @@ class ProbeState:
         ).fetchone()
         return {
             "next_sequence": int(self._metadata("next_sequence", "1")),
+            "grok_v1_withheld": json.loads(self._metadata("grok_v1_withheld", "{}")),
             "outbox_total": int(row["total"] or 0),
             "outbox_pending": int(row["pending"] or 0),
             "oldest_pending_sequence": row["oldest_pending"],

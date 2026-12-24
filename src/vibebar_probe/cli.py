@@ -189,12 +189,13 @@ def _cycle(
         "oversized_non_usage": result.oversized_non_usage,
         "quarantined_rows": result.quarantined_rows,
     }
-    # The fact list is no longer needed while rendering and sealing a batch.
-    del result
-    if not any(status in ("error", "locked") for status in sources.values()):
-        with state.connection:
+    with state.connection:
+        state._set_metadata("grok_v1_withheld", json.dumps(result.grok_v1_withheld, sort_keys=True))
+        if not any(status in ("error", "locked") for status in sources.values()):
             state._set_metadata("last_scan_at", timestamp())
             state._set_metadata("last_scan_started_at", scanned_at)
+    # The fact list is no longer needed while rendering and sealing a batch.
+    del result
     sequence = state.enqueue(
         config=config,
         identity=identity,
