@@ -114,6 +114,15 @@ class IncrementalTests(unittest.TestCase):
         _, facts = self.scan()
         self.assertEqual(sorted(f.input_tokens for f in facts), [1, 9])
 
+    def test_rebuilt_middle_with_identical_edges_and_growth(self):
+        padding = json.dumps({"padding": "x" * 8192}) + "\n"
+        path = self.paths["claude"]
+        path.write_text(padding + line("claude", 3) + padding)
+        self.scan()
+        path.write_text(padding + line("claude", 8) + padding + line("claude", 1))
+        _, facts = self.scan()
+        self.assertEqual(sorted(f.input_tokens for f in facts), [1, 8])
+
     def test_retry_partial_line_and_metadata_invalidation(self):
         self.scan(commit=False)
         self.assertEqual(len(self.scan()[1]), 3)

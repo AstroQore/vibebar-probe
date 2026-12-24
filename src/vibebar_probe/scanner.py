@@ -244,6 +244,7 @@ def _jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
 @dataclass
 class UsageRead:
     start: int = 0
+    digest: Any = field(default_factory=hashlib.sha256)
     partial: int | None = None
     unchanged: bool = False
     previous: _Checkpoint | None = None
@@ -406,6 +407,8 @@ def _usage_jsonl(path, markers, read, guard=None, *, tool=None, v2=True):
                     return
                 large = len(line) > soft_limit
                 if large:
+                    before_line = read.digest.copy()
+                    read.digest.update(line)
                     candidate = any(marker in line for marker in markers)
                     suffix = line[-overlap:]
                     while not line.endswith(b"\n"):
@@ -415,7 +418,9 @@ def _usage_jsonl(path, markers, read, guard=None, *, tool=None, v2=True):
                         if not line:
                             read.incomplete = True
                             read.partial = offset
+                            read.digest = before_line
                             return
+                        read.digest.update(line)
                         joined = suffix + line
                         candidate = candidate or any(marker in joined for marker in markers)
                         suffix = joined[-overlap:]
@@ -432,6 +437,8 @@ def _usage_jsonl(path, markers, read, guard=None, *, tool=None, v2=True):
                     read.incomplete = True
                     read.partial = offset
                     return
+                if not large:
+                    read.digest.update(line)
                 size = end - offset if large else len(line)
                 key = f"{identity}:{offset}:{size}"
                 if guard and guard.blocked(key):
@@ -818,7 +825,7 @@ def _antigravity_snapshot(path, state_directory, fingerprint):
 class _Checkpoint:
     signature: tuple
     context: tuple
-    boundary: bytes
+    prefix_digest: bytes
     data: object
     counters: tuple
     weight: int
@@ -865,16 +872,22 @@ class ScanCache:
             self.weight += entry.weight
 
 
-def _boundary(path, size):
-    """Check both ends of the previous prefix before trusting apparent growth."""
+def _prefix_hash(path, size, guard):
+    """Growth alone cannot distinguish append from truncate and regrow."""
     descriptor = _open_regular(path)
     if descriptor is None:
         raise ParserError("source unreadable")
+    digest = hashlib.sha256()
     with os.fdopen(descriptor, "rb") as stream:
-        digest = hashlib.sha256(stream.read(min(4096, size)))
-        stream.seek(max(0, size - 4096))
-        digest.update(stream.read(min(4096, size)))
-        return digest.digest()
+        while size:
+            if guard and guard.stopping:
+                raise ScanStopped()
+            block = stream.read(min(size, 256 * 1024))
+            if not block:
+                raise ParserError("source shortened during prefix verification")
+            digest.update(block)
+            size -= len(block)
+    return digest
 
 
 def _inventory(home, tool, state_directory, guard, stats, directories):
@@ -1059,19 +1072,22 @@ class UsageScanner:
         read.checkpoint = signature, context, self._counts()
         old = self.cache.pop(path)
         if old and old.context == context:
-            size = old.signature[2]
-            if signature == old.signature or (
-                signature[:2] == old.signature[:2] and signature[2] > size
-                and _boundary(path, size) == old.boundary
-            ):
-                read.previous = old
-                read.start = size if old.partial is None else old.partial
-                read.unchanged = signature == old.signature
-                if read.unchanged and old.partial is not None:
-                    read.incomplete = True
-                    read.partial = old.partial
-                self._add_counts(old.counters)
-                return old.data
+            start = old.signature[2] if old.partial is None else old.partial
+            if signature != old.signature:
+                if signature[:2] != old.signature[:2] or signature[2] <= old.signature[2]:
+                    return None
+                digest = _prefix_hash(path, start, self.scan_guard)
+                if digest.digest() != old.prefix_digest:
+                    return None
+                read.digest = digest
+            read.previous = old
+            read.start = start
+            read.unchanged = signature == old.signature
+            if read.unchanged and old.partial is not None:
+                read.incomplete = True
+                read.partial = old.partial
+            self._add_counts(old.counters)
+            return old.data
         return None
 
     def _remember(self, path, read, data, weight):
@@ -1083,9 +1099,9 @@ class UsageScanner:
         if read.unchanged:
             self.cache.put(path, read.previous)
             return
-        boundary = _boundary(path, signature[2])
         if signature == _file_fingerprint(path):
-            entry = _Checkpoint(signature, context, boundary, data, self._delta(before), 1 + weight, read.partial)
+            entry = _Checkpoint(signature, context, read.digest.digest(), data,
+                                self._delta(before), 1 + weight, read.partial)
             self.cache.put(path, entry)
 
     def _usage_rows(self, path, tool, read):
