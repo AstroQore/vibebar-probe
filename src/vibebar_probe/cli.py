@@ -28,7 +28,7 @@ from .profile import (
     profile_state,
     validate_profile,
 )
-from .scanner import AntigravityCache, ScanGuard, ScanStopped, UsageScanner, clean_antigravity_snapshots, validate_state_directory
+from .scanner import AntigravityCache, ScanCache, ScanGuard, ScanStopped, UsageScanner, clean_antigravity_snapshots, validate_state_directory
 from .state import ProbeState
 from .transport import RelayClient, UploadResult
 from . import __version__
@@ -146,6 +146,13 @@ def _prepare_directories(args: argparse.Namespace, *names: str) -> None:
             ensure_directory(os.path.dirname(getattr(args, name)))
 
 
+def _next_scan(started, finished, interval):
+    # Keep normal cadence for short scans. Near saturation, allow at
+    # least as much rest as work, capped at one full interval.
+    rest = min(interval, finished - started)
+    return max(started + interval, finished + rest)
+
+
 def _cycle(
     config: ProbeConfig,
     identity_path: str,
@@ -154,6 +161,7 @@ def _cycle(
     *,
     antigravity_cache: AntigravityCache | None = None,
     scan_guard: ScanGuard | None = None,
+    scan_cache: ScanCache | None = None,
 ) -> tuple[ProbeConfig, dict[str, object]]:
     """Run one scan/enqueue/upload cycle; return the configuration to reuse.
 
@@ -169,7 +177,7 @@ def _cycle(
     scanner = UsageScanner(
         config, identity.identifier_secret, state.register_source,
         state_directory=state.path.absolute().parent, antigravity_cache=antigravity_cache,
-        scan_guard=scan_guard or ScanGuard(state.path),
+        scan_guard=scan_guard or ScanGuard(state.path), scan_cache=scan_cache,
     )
     scanned_at = timestamp()
     observed = changed = 0
@@ -180,6 +188,8 @@ def _cycle(
         changed += state.record_facts(facts)
 
     result = scanner.scan(consume=record)
+    if scan_cache is not None:
+        scan_cache.acknowledge()
     sources = result.statuses
     scan_summary = {
         "sources": sources,
@@ -535,6 +545,7 @@ def _run(args, path):
     follower = CoreKeyFollower(args.config)
     drain = LegacyDrain()
     antigravity_cache = AntigravityCache()
+    legacy_cache, writer_cache = ScanCache(), ScanCache()
     scan_guard = None
 
     def stop(_signum, _frame):
@@ -576,7 +587,7 @@ def _run(args, path):
                     ))
                     try:
                         _, legacy = _cycle(config, args.identity, state, follower, antigravity_cache=antigravity_cache,
-                                           scan_guard=scan_guard)
+                                           scan_guard=scan_guard, scan_cache=legacy_cache)
                     finally:
                         state.close()
                     interval = config.scan_interval_seconds
@@ -614,7 +625,8 @@ def _run(args, path):
                                 elif legacy_active and durable != "active":
                                     _legacy_continuation(args.state, "active")
                                 try:
-                                    v2.run_cycle(local, stopping=lambda: not running, antigravity_cache=antigravity_cache, scan_guard=scan_guard)
+                                    v2.run_cycle(local, stopping=lambda: not running, antigravity_cache=antigravity_cache, scan_guard=scan_guard,
+                                                 scan_cache=writer_cache)
                                 finally:
                                     if running and legacy_active:
                                         _continue_legacy(local, attempt_legacy, drain,
@@ -654,7 +666,7 @@ def _run(args, path):
         print(json.dumps(summary, separators=(",", ":"), sort_keys=True), flush=True)
         if args.command == "run-once":
             return
-        deadline = started + interval
+        deadline = _next_scan(started, time.monotonic(), interval)
         while running and time.monotonic() < deadline:
             time.sleep(min(1, max(0, deadline - time.monotonic())))
 

@@ -78,6 +78,7 @@ class Local:
             CREATE INDEX IF NOT EXISTS source_identity ON sources(identity);
             CREATE TABLE IF NOT EXISTS rollout_copies (source TEXT PRIMARY KEY, digest TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS locations (path_key TEXT PRIMARY KEY, source TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS locations_source ON locations(source);
             CREATE TABLE IF NOT EXISTS grok_source_sessions (
                 path_key TEXT PRIMARY KEY, session_key TEXT NOT NULL, legacy INTEGER NOT NULL
             );
@@ -126,6 +127,10 @@ class Local:
             WHERE grok_source_sessions.legacy = 0;
         """)
 
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO meta VALUES ('ledger_id', ?)",
+                            (wire.canonical(os.urandom(16).hex()),))
+
     def __enter__(self):
         return self
 
@@ -146,6 +151,7 @@ class Local:
             dict(self.db.execute("SELECT path_key, source FROM locations")),
             {row[0] for row in self.db.execute("SELECT path_key FROM retired_sources")},
             {row[0] for row in self.db.execute("SELECT session_key FROM retired_grok_sessions")},
+            ledger_id=self.get("ledger_id"), revision=self.get("scan_revision"),
         )
 
     def remember_usage_receipt(self, identifier, payload):
@@ -196,10 +202,7 @@ class Local:
         for source in sources:
             key = source.source_key
             path_key, generation, retired = plan.changes[(key, source.path)]
-            if plan.is_retired(path_key):
-                rejected.add(key)
-                continue
-            if retired and not source.complete:
+            if plan.rejects(source):
                 rejected.add(key)
                 continue
             for old in retired:
@@ -291,6 +294,7 @@ class Local:
                      if source.complete and source.tool in ("codex", "grok", "claude")}
         invalid_sources = set()
         with self.db:
+            start_changes = self.db.total_changes
             rejected = self.apply_sources(plan, sources) if plan is not None else set()
             self.db.execute("INSERT OR IGNORE INTO dirty SELECT DISTINCT harness, hour FROM events WHERE hour < ?",
                             (cutoff,))
@@ -354,6 +358,9 @@ class Local:
             for source, keep in reconcile.items():
                 if source not in rejected and source not in invalid_sources:
                     self.drop_source(source, keep)
+            if self.db.total_changes != start_changes:
+                self.set("scan_revision", os.urandom(16).hex())
+        reconcile.clear()  # Release event keys before materializing dirty hours.
         for harness, hour in self.db.execute("SELECT harness, hour FROM dirty").fetchall():
             with self.db:
                 existing = {row[0] for row in self.db.execute(
@@ -371,6 +378,9 @@ class Local:
                 self.db.executemany("UPDATE desired SET body = NULL, payload_hash = NULL WHERE id = ?", [(key,) for key in existing])
                 self.db.execute("DELETE FROM dirty WHERE harness = ? AND hour = ?", (harness, hour))
 
+        if plan is not None:
+            plan.scan_revision = self.get("scan_revision")
+            plan.accepted = not rejected and not invalid_sources
         return skipped
 
     def changed_usage(self, *, deletions_only=False, through=None):
@@ -389,7 +399,11 @@ class Local:
 class SourcePlan:
     """Resolve file identity from a snapshot. Only successful parses are applied."""
 
-    def __init__(self, sources, locations, retired=(), retired_grok_sessions=()):
+    def __init__(self, sources, locations, retired=(), retired_grok_sessions=(), *,
+                 ledger_id=None, revision=None):
+        self.ledger_id = ledger_id
+        self.scan_revision = revision
+        self.accepted = False
         self.sources = sources
         self.locations = locations
         self.retired = set(retired)
@@ -398,6 +412,23 @@ class SourcePlan:
         self.path_by_source = {key: path for path, key in locations.items()}
         self.by_identity = {data[0]: key for key, data in sorted(sources.items(), reverse=True)}
         self.changes = {}
+
+    @contextmanager
+    def scan_attempt(self):
+        # Values are immutable or replaced, never mutated in place.
+        before = vars(self).copy()
+        for name, value in before.items():
+            if isinstance(value, dict):
+                setattr(self, name, value.copy())
+        try:
+            yield
+        except BaseException:
+            vars(self).update(before)
+            raise
+
+    def rejects(self, source):
+        path_key, _, retired = self.changes[source.source_key, source.path]
+        return self.is_retired(path_key) or bool(retired and not source.complete)
 
     def is_retired(self, path_key):
         return path_key in self.retired

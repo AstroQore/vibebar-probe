@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import random
@@ -30,6 +31,7 @@ class OutboxBatch:
 class ProbeState:
     def __init__(self, path: str, *, accept_antigravity_partial_replacements: bool = False) -> None:
         target = self.path = Path(path)
+        self._scanning = False
         self.accept_antigravity_partial_replacements = accept_antigravity_partial_replacements
         old_umask = os.umask(0o077)
         try:
@@ -111,12 +113,39 @@ class ProbeState:
             self.connection.execute(
                 "INSERT OR IGNORE INTO metadata(key, value) VALUES('next_sequence', '1')"
             )
+            self.connection.execute(
+                "INSERT OR IGNORE INTO metadata(key, value) VALUES('ledger_id', lower(hex(randomblob(16))))"
+            )
+            self.ledger_id = self._metadata("ledger_id", "")
             # Earlier builds could pin a session before recording its usage.
             columns = self.connection.execute("PRAGMA table_info(grok_v1_sessions)")
             if not any(column["name"] == "fact_backed" for column in columns):
                 self.connection.execute(
                     "ALTER TABLE grok_v1_sessions ADD COLUMN fact_backed INTEGER NOT NULL DEFAULT 0"
                 )
+
+    @property
+    def scan_revision(self):
+        return self._metadata("scan_revision", "")
+
+    def _advance_scan(self):
+        self.connection.execute(
+            "INSERT OR REPLACE INTO metadata VALUES ('scan_revision', lower(hex(randomblob(16))))"
+        )
+
+    @contextmanager
+    def scan_attempt(self):
+        """Stage registrations, resets and ownership decisions until the tool finishes."""
+        self.connection.execute("SAVEPOINT scan_attempt")
+        self._scanning = True
+        try:
+            yield
+        except BaseException:
+            self.connection.execute("ROLLBACK TO scan_attempt")
+            raise
+        finally:
+            self._scanning = False
+            self.connection.execute("RELEASE scan_attempt")
 
     def has_source(self, source_key: str) -> bool:
         return (
@@ -147,7 +176,7 @@ class ProbeState:
         self, discovered: dict[str, tuple[str, str]], possible: dict[str, tuple[str, str]]
     ) -> tuple[set[str], set[str], int | float | None]:
         """Return registered keys, missing known legacy sessions, and the latest unmatched usage cutoff."""
-        with self.connection:
+        with nullcontext() if self._scanning else self.connection:
             last_observed = dict(self.connection.execute(
                 "SELECT source_key, observed_at FROM sources WHERE tool = 'grok'"
             ))
@@ -208,7 +237,7 @@ class ProbeState:
         if proved:
             kind = proved.pop()
             if persist:
-                with self.connection:
+                with nullcontext() if self._scanning else self.connection:
                     return self._record_grok_v1_owner(session_key, kind)
             return kind
         return None
@@ -247,6 +276,11 @@ class ProbeState:
                 ),
             )
         else:
+            # Only Grok uses last observation time for ownership decisions.
+            # Avoid a synchronous WAL commit per unchanged sibling.
+            if (source.tool != "grok" and row["file_identity"] == source.file_identity
+                    and source.size == row["size"]):
+                return int(row["generation"])
             replaced = row["file_identity"] != source.file_identity or source.size < row["size"]
             accepted_partial = (not source.complete and replaced and source.tool == "antigravity"
                                 and self.accept_antigravity_partial_replacements
@@ -284,7 +318,9 @@ class ProbeState:
                 self._upsert_operation(
                     f"{'partial-source-reset' if accepted_partial else 'source-reset'}:{source.source_key}:{generation}", operation, now
                 )
-        self.connection.commit()
+        self._advance_scan()
+        if not self._scanning:
+            self.connection.commit()
         return generation
 
     def record_facts(self, facts: tuple[UsageFact, ...] | list[UsageFact]) -> int:
@@ -326,6 +362,8 @@ class ProbeState:
                     (fact.event_key, rendered, _parse_timestamp(fact.observed_at)),
                 )
                 changed += 1
+            if changed:
+                self._advance_scan()
         return changed
 
     def _upsert_operation(self, key: str, operation: dict[str, Any], observed_at: int) -> None:
