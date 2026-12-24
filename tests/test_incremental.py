@@ -664,3 +664,23 @@ class IncrementalTests(unittest.TestCase):
                     self.scan(legacy=state, commit=commit)
                 self.assertEqual([c.args[0] for c in reads.call_args_list], [path])
             self.assertEqual(state.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 5)
+
+    def test_resolution_failure_retries_without_inventory_change(self):
+        path = self.paths["claude"]
+        path.with_name("sibling.jsonl").write_text(line("claude", 4))
+        original = Path.resolve
+
+        def resolve(candidate, *args, **kwargs):
+            if candidate == path:
+                raise PermissionError()
+            return original(candidate, *args, **kwargs)
+
+        with patch.object(Path, "resolve", resolve):
+            self.assertEqual(self.scan()[0].statuses["claude"], "error")
+            self.assertFalse(self.scan()[1])
+        with patch.object(scanner, "_usage_jsonl", wraps=scanner._usage_jsonl) as reads:
+            result, facts = self.scan()
+        self.assertEqual(result.statuses["claude"], "ok")
+        self.assertEqual([c.args[0] for c in reads.call_args_list], [path])
+        self.assertEqual([f.input_tokens for f in facts], [3])
+        self.assertFalse(self.scan()[1])

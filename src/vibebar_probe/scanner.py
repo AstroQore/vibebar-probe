@@ -1321,6 +1321,7 @@ class UsageScanner:
 
     def _files(self, tool, root, **options):
         def incomplete():
+            self.recheck = True
             self.incomplete_sources[tool] = self.incomplete_sources.get(tool, 0) + 1
 
         if self.inventory is None:
@@ -2750,6 +2751,7 @@ class UsageScanner:
                 try:
                     source, generation = self._registered("grok", path, complete=file_complete, retires=retires)
                 except OSError:
+                    self.recheck = True
                     incomplete += 1
                     continue
                 if generation is None:
@@ -3023,6 +3025,7 @@ class UsageScanner:
             try:
                 source, generation = self._registered("antigravity", path, complete=complete)
             except OSError:
+                self.recheck = True
                 incomplete += 1
                 continue
             if generation is None:
