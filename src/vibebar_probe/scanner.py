@@ -545,6 +545,7 @@ class _GrokLegacyRead:
     signature: tuple[int, int, int, int, int]
     deltas: list[tuple[str, int, int, str]]
     incomplete: int
+    counts: tuple
 
 
 def _signature(stat: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -865,6 +866,7 @@ def _retained_bytes(value, seen):
 
 
 _FACT_FIELDS = tuple(f.name for f in fields(UsageFact))
+_EVENT_KEY_INDEX = _FACT_FIELDS.index("event_key")
 
 
 def _fact_values(fact):
@@ -877,22 +879,47 @@ class _Receipts:
     Only the fingerprint is needed on idle cycles. On changes, reconstruct
     the per-file index for this scan only. Never deserialize executable objects.
     """
-    def __init__(self, directory, limit, records):
+    def __init__(self, directory, limit):
         self.stream = tempfile.SpooledTemporaryFile(max_size=limit, dir=directory)
-        for key, value in records.items():
-            row = json.dumps((key, value), separators=(",", ":")).encode() + b"\n"
-            if directory is None and self.stream.tell() + len(row) > limit:
-                # Library callers without a state directory cannot spill.
-                raise OSError("no private directory for scan index")
-            self.stream.write(row)
+        self.memory_limit = limit if directory is None else None
+
+    def write(self, value):
+        offset = self.stream.tell()
+        row = json.dumps(value, separators=(",", ":")).encode() + b"\n"
+        if self.memory_limit is not None and offset + len(row) > self.memory_limit:
+            raise OSError("no private directory for scan index")
+        self.stream.write(row)
+        return offset
+
+    def finish(self, records):
+        self.start = self.stream.seek(0, os.SEEK_END)
+        for item in records.items():
+            self.write(item)
+        self.stream.flush()
 
     def load(self):
-        self.stream.seek(0)
+        self.stream.seek(self.start)
         return dict(json.loads(row) for row in self.stream)
+
+    def candidates(self, span):
+        start, count, won = span
+        self.stream.seek(start)
+        winners = set(won)
+        for i in range(count):
+            values, sidechain, subagent, _ = json.loads(self.stream.readline())
+            yield (values, sidechain, subagent), i in winners
+
+    def fact(self, offset):
+        self.stream.seek(offset)
+        values, _, _, mtime = json.loads(self.stream.readline())
+        return _with_clock(UsageFact(*values), mtime)
 
     def __del__(self):
         if hasattr(self, "stream"):
-            self.stream.close()
+            try:
+                self.stream.close()
+            except OSError:
+                pass  # Best-effort cleanup after a failed flush (e.g. ENOSPC).
 
 
 def _inventory_id(stamps):
@@ -911,7 +938,7 @@ class ScanCache:
     def __init__(self, max_bytes=32 * 1024 * 1024, index_bytes=1024 * 1024):
         self.max_bytes = max_bytes
         self.index_bytes = max(1, index_bytes)
-        self.scope = self.cutoff = None
+        self.scope = self.cutoff = self.ledger = None
         self.committed = {}
         self.pending = {}
         self.entries = {}
@@ -923,7 +950,11 @@ class ScanCache:
             self.committed.clear()
         self.cutoff = cutoff
 
-    def begin(self, scope):
+    def begin(self, scope, ledger):
+        # The writer updates the plan only after ingestion. Match that revision
+        # on the next scan, even if a backup has the same stable ledger ID.
+        self.ledger = ledger
+        scope += (getattr(ledger, "ledger_id", None), getattr(ledger, "scan_revision", None))
         if scope != self.scope:
             self.committed.clear()
             self.entries.clear()
@@ -933,7 +964,14 @@ class ScanCache:
         self.pending = {}
 
     def acknowledge(self):
-        self.committed.update(self.pending)
+        if not self.pending:
+            return
+        if not getattr(self.ledger, "accepted", True):
+            self.pending.clear()
+            return
+        self.scope = (*self.scope[:-1], getattr(self.ledger, "scan_revision", None))
+        self.ledger = None
+        self.committed = self.pending
         self.pending = {}
 
     def pop(self, path):
@@ -1069,9 +1107,10 @@ class UsageScanner:
 
     def scan(self, observed_at: datetime | None = None, *, consume=None) -> ScanResult:
         observed = timestamp(observed_at)
+        ledger = getattr(self.generation, "__self__", None)
+        attempt = getattr(ledger, "scan_attempt", nullcontext)
         self.cache.begin((self.home, self.secret, self.v2, self.writer_id,
-                          self.config.codex_service_tier, self.state_directory,
-                          getattr(getattr(self.generation, "__self__", None), "ledger_id", None)))
+                          self.config.codex_service_tier, self.state_directory), ledger)
         self.stats.clear()
         self.resolved.clear()
         self.skipped_events = 0
@@ -1096,19 +1135,20 @@ class UsageScanner:
             self.directories = []
             self.prior, self.records = {}, {}
             self.index_keys = {}
+            self.previous_index = self.index = None
             self.reused = set()
-            self.retry = False
+            self.retry = self.recheck = False
             if self.incremental:
                 try:
                     stamps = _inventory(self.home, tool, self.state_directory, self.scan_guard,
                                         self.stats, self.directories)
                 except OSError:
                     pass  # Never trust partial sibling signatures.
-                previous = self.cache.committed.pop(tool, None)
+                previous = self.cache.committed.get(tool)
                 if consume is not None and previous and stamps is not None:
                     fingerprint, status, counts, incomplete, withheld, receipts = previous
                     if _inventory_id(stamps) == fingerprint:
-                        self.cache.committed[tool] = previous
+                        self.cache.pending[tool] = previous
                         statuses[tool] = status
                         self.incomplete_sources[tool] = incomplete
                         self.grok_v1_withheld.update(withheld)
@@ -1116,13 +1156,19 @@ class UsageScanner:
                         continue
                     try:
                         self.prior = receipts.load()
+                        self.previous_index = receipts
                     except (OSError, ValueError):
                         pass  # The optional index is never authoritative.
                 self.inventory = stamps
+                if consume is not None and stamps is not None:
+                    self.index = _Receipts(self.state_directory, self.cache.index_bytes)
             before = self._counts()
+            registrations_only = (not self.v2 and self.incremental and
+                                  self.cache.scope[-1] == getattr(ledger, "scan_revision", None))
             try:
                 try:
-                    tool_facts, tool_sources, status = callback(observed)
+                    with attempt():
+                        tool_facts, tool_sources, status = callback(observed)
                 except _ResumeChanged:
                     # No facts have reached the consumer. Discard the mixed
                     # version and read current files from zero exactly once.
@@ -1130,12 +1176,14 @@ class UsageScanner:
                     self.grok_v1_withheld.clear()
                     self.incomplete_sources.pop(tool, None)
                     self.retry = True
+                    self.index_keys.clear()
                     self.prior, self.records = {}, {}
                     self.reused.clear()
-                    self.inventory = None
+                    self.inventory = self.index = None
                     self.stats.clear()
                     self.resolved.clear()
-                    tool_facts, tool_sources, status = callback(observed)
+                    with attempt():
+                        tool_facts, tool_sources, status = callback(observed)
             except sqlite3.OperationalError as error:
                 code = getattr(error, "sqlite_errorcode", 0) or 0
                 # 5 and 6 are SQLITE_BUSY and SQLITE_LOCKED; sqlite3 names them only from Python 3.11.
@@ -1145,22 +1193,37 @@ class UsageScanner:
             except (OSError, sqlite3.Error, ValueError, TypeError):
                 statuses[tool] = "error"
             else:
+                if registrations_only:
+                    # v1 commits registrations before handing off facts. These
+                    # writes are ours, so a retry can still use sibling receipts.
+                    # A later fact commit requires an explicit acknowledgement.
+                    self.cache.scope = (*self.cache.scope[:-1], getattr(ledger, "scan_revision", None))
                 if self.reused:
                     # A complete observation with no facts would delete the
                     # source in v2. Only send newly promoted duplicate winners.
-                    prior_winners = self.prior.get("winners", {})
-                    tool_facts = [f for f in tool_facts if f.source_key not in self.reused
-                                  or prior_winners.get(f.event_key) != f.source_key]
+                    if tool != "claude":
+                        prior_winners = self.prior.get("winners", {})
+                        tool_facts = [f for f in tool_facts if f.source_key not in self.reused
+                                      or prior_winners.get(f.event_key) != f.source_key]
                     tool_sources = [s for s in tool_sources if s.source_key not in self.reused]
                 if consume is None:
                     facts.extend(tool_facts)
+                elif tool == "claude" and self.index is not None:
+                    batch = []
+                    for fact in tool_facts:
+                        batch.append(fact)
+                        if len(batch) == 512:
+                            consume(batch)
+                            batch = []
+                    if batch:
+                        consume(batch)
                 else:
                     consume(tool_facts)
                 del tool_facts
                 sources.extend(tool_sources)
                 statuses[tool] = "error" if self.incomplete_sources.get(tool) else status
                 if (consume is not None and stamps is not None and not self.retry
-                        and status not in ("error", "locked")):
+                        and (self.recheck or status not in ("error", "locked"))):
                     if tool == "grok" and self.state_directory:
                         store = self.state_directory / "grok-ownership.json"
                         try:
@@ -1168,11 +1231,12 @@ class UsageScanner:
                         except OSError:
                             continue
                     try:
-                        receipts = _Receipts(self.state_directory, self.cache.index_bytes, self.records)
+                        receipts = self.index
+                        receipts.finish(self.records)
                     except OSError:
                         continue  # Never block ledger ingestion on cache pressure.
                     self.cache.pending[tool] = (
-                        _inventory_id(stamps), statuses[tool], self._delta(before),
+                        None if self.recheck else _inventory_id(stamps), statuses[tool], self._delta(before),
                         self.incomplete_sources.get(tool, 0), dict(self.grok_v1_withheld), receipts,
                     )
             self.prior = self.records = {}
@@ -1320,6 +1384,10 @@ class UsageScanner:
 
     def _resolved(self, path):
         return self.resolved.get(path) or path.resolve()
+
+    def _rejected(self, source):
+        rejects = getattr(getattr(self.generation, "__self__", None), "rejects", None)
+        return rejects is not None and rejects(source)
 
     def _registered(self, tool, path, *, complete=True, retires=()):
         observation = _observation(tool, path, self.secret, stat=self._stat(path), resolved=self._resolved(path))
@@ -1604,7 +1672,7 @@ class UsageScanner:
                     raw_counts, current_tier,
                 ))
             except ParserError as error:
-                self.retry = True
+                self.recheck = True
                 _skip_source("codex", source, error)
                 incomplete += 1
                 continue
@@ -1654,7 +1722,7 @@ class UsageScanner:
                     _int(counts.get("output_tokens")))
         return None
 
-    def _scan_claude(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
+    def _scan_claude(self, observed: str) -> tuple[Iterable[UsageFact], list[SourceObservation], str]:
         roots = [self.home / ".claude/projects", self.home / ".config/claude/projects"]
         files = []
         unchanged = incomplete = 0
@@ -1675,6 +1743,27 @@ class UsageScanner:
         files.sort()
         sources: list[SourceObservation] = []
         winners: dict[str, _ClaudeCandidate] = {}
+        # Keep only rank and a byte offset per shared event. The anonymous
+        # stream holds normalized candidates, including losers that may be
+        # promoted later without reopening an unchanged source.
+        indexed = {}
+
+        def save(rows, source_key, mtime):
+            try:
+                span = [self.index.stream.tell(), 0, []]
+                ranks = {}
+                for (values, sidechain, subagent), won in rows:
+                    key = values[_EVENT_KEY_INDEX]
+                    rank = ranks.setdefault((sidechain, subagent), (sidechain, subagent, source_key))
+                    offset = self.index.write((values, sidechain, subagent, mtime))
+                    if key not in indexed or rank < indexed[key][0]:
+                        indexed[key] = (rank, offset, span[2], span[1], won)
+                    span[1] += 1
+                return span if span[1] else None
+            except (OSError, ValueError):
+                # Retry without any optional index, before publishing facts.
+                raise _ResumeChanged() from None
+
         for path in files:
             source, generation = self._registered("claude", path)
             if not self.v2:
@@ -1688,15 +1777,32 @@ class UsageScanner:
                 self.reused.add(source.source_key)
                 if self.v2:
                     sources.append(source)
-                for values, sidechain, subagent in shared:
-                    fact = UsageFact(*values)
-                    candidate = _ClaudeCandidate(fact, sidechain, subagent, fact.source_key, True)
-                    self._choose_claude(winners, candidate, mtime)
+                if shared:
+                    self.records[self.index_keys[path]][2] = (
+                        missing, save(self.previous_index.candidates(shared), source.source_key, mtime)
+                    )
                 continue
             file_candidates: list[tuple[str, _ClaudeCandidate]] = []
             read = UsageRead()
             try:
+                # Shared-only checkpoints refer to the last committed span.
+                # An unacknowledged cursor must never borrow a different prefix.
+                old = self.cache.entries.get(path)
+                prior = self.prior.get(self.index_keys.get(path))
+                if old and old.data is None and (
+                    not prior or prior[0] != [list(old.signature), *old.context]
+                    or not prior[2] or not prior[2][1]
+                ):
+                    self.cache.pop(path)
                 file_candidates = self._resume(path, read, source.source_key, generation) or []
+                if read.previous and read.previous.data is None:
+                    try:
+                        for (values, side, sub), _won in self.previous_index.candidates(prior[2][1]):
+                            fact = UsageFact(*values)
+                            candidate = _ClaudeCandidate(fact, side, sub, fact.source_key, True)
+                            file_candidates.append((fact.event_key, candidate))
+                    except (OSError, ValueError):
+                        raise _ResumeChanged() from None
                 for offset, obj in self._usage_rows(path, "claude", read):
                     message = obj.get("message")
                     if obj.get("type") != "assistant" or not isinstance(message, dict):
@@ -1759,26 +1865,51 @@ class UsageScanner:
                         shared=bool(message_id and request_id and (self.v2 or session_id)),
                     )
                     file_candidates.append((event_key, candidate))
-                self._remember(path, read, file_candidates)
+                indexed_only = self.index is not None and file_candidates and all(
+                    c.shared for _, c in file_candidates
+                )
+                self._remember(path, read, None if indexed_only else file_candidates)
             except ParserError as error:
-                self.retry = True
+                self.recheck = True
                 _skip_source("claude", source, error)
                 incomplete += 1
                 continue
             incomplete += read.incomplete or (self.v2 and read.skipped > 0)
             if self.v2:
                 sources.append(replace(source, complete=not read.incomplete and not read.skipped))
+            if self.v2 and self._rejected(sources[-1]):
+                continue
             candidates = dict(file_candidates).items() if self.v2 else file_candidates
-            shared = []
+            shared = None
+            if self.index is not None:
+                rows = (((_fact_values(c.fact), c.sidechain, c.subagent), False)
+                        for _, c in candidates if c.shared)
+                shared = save(rows, source.source_key, mtime)
             for event_key, candidate in candidates:
-                self._choose_claude(winners, candidate, mtime)
-                if self.inventory is not None and candidate.shared:
-                    shared.append((_fact_values(candidate.fact), candidate.sidechain, candidate.subagent))
+                if self.index is None or not candidate.shared:
+                    self._choose_claude(winners, candidate, mtime)
             self._record(path, before_file, (int(read.incomplete or (self.v2 and read.skipped > 0)), shared))
-        if self.inventory is not None:
-            self.records["winners"] = {key: c.source_key for key, c in winners.items() if c.shared}
         self.incomplete_sources["claude"] = self.incomplete_sources.get("claude", 0) + incomplete
-        return [winners[key].fact for key in sorted(winners)], sources, "error" if self.v2 and len(sources) != len(files) else "ok" if files or unchanged else "absent"
+        status = "error" if self.v2 and len(sources) != len(files) else "ok" if files or unchanged else "absent"
+        if self.index is None:
+            return [winners[key].fact for key in sorted(winners)], sources, status
+
+        try:
+            self.index.stream.flush()
+        except OSError:
+            raise _ResumeChanged() from None
+
+        def selected():
+            for key in sorted((*winners, *indexed)):
+                if key in winners:
+                    yield winners[key].fact
+                else:
+                    _, offset, won, position, already_sent = indexed[key]
+                    won.append(position)
+                    if not already_sent:
+                        yield self.index.fact(offset)
+
+        return selected(), sources, status
 
     def _choose_claude(self, winners, candidate, mtime):
         key = candidate.fact.event_key
@@ -2164,17 +2295,20 @@ class UsageScanner:
             if self.inventory is not None:
                 self._record(path, before_file, (int(read.incomplete), [_fact_values(f) for f in candidates]))
         except (ParserError, OSError) as exc:
-            self.retry = True
+            self.recheck = True
             logger.warning("skipping unreadable Grok usage file (%s)", type(exc).__name__)
             return [], None, 1
         complete = before == self.skipped_events and not read.incomplete
+        source = replace(source, complete=complete)
+        if self._rejected(source):
+            return [], source, int(read.incomplete)
         emitted: list[UsageFact] = []
         for fact in candidates:
             if fact.event_key not in seen:
                 seen.add(fact.event_key)
                 emitted.append(fact)
         session_key = self._session("grok", path.parent.name, source)
-        return emitted, replace(source, complete=complete, grok_legacy_session=session_key), int(read.incomplete)
+        return emitted, replace(source, grok_legacy_session=session_key), int(read.incomplete)
 
     def _read_grok_legacy_v1(
         self, path: Path, source: SourceObservation
@@ -2201,7 +2335,8 @@ class UsageScanner:
                 snapshots.append((epoch, offset, total, model))
             self._remember(path, read, snapshots)
         except ParserError as error:
-            self.retry = True
+            self.recheck = True
+            self.failed_legacy.add(path)
             _skip_source("grok", source, error)
             return [], 1
         deltas: list[tuple[str, int, int, str]] = []
@@ -2237,8 +2372,9 @@ class UsageScanner:
             source = _observation("grok", path, self.secret, stat=stat)
             signature = _signature(stat)
             if cached is None or cached.signature != signature:
+                before = self._counts()
                 deltas, incomplete = self._read_grok_legacy_v1(path, source)
-                cached = _GrokLegacyRead(signature, deltas, incomplete)
+                cached = _GrokLegacyRead(signature, deltas, incomplete, self._delta(before))
             if _signature(path.stat()) == signature:
                 return source, cached
         raise OSError("Grok legacy source changed during read")
@@ -2247,11 +2383,19 @@ class UsageScanner:
         self, path: Path, observed: str, read_result: _GrokLegacyRead | None
     ) -> tuple[list[UsageFact], SourceObservation | None, int]:
         before_file = self._counts()
-        saved_file = self._receipt(path, self._siblings(path))
+        siblings = self._siblings(path)
+        saved_file = self._receipt(path, siblings)
         if saved_file is not None:
+            if read_result is not None:
+                self._add_counts(tuple(-n for n in self._delta(before_file)))
             return [], None, saved_file
         source, snapshot = self._grok_legacy_snapshot(path, read_result)
-        self._record(path, before_file, snapshot.incomplete)
+        # Ownership preflight can have parsed this file before emission.
+        # A later pinned legacy cycle no longer performs that preflight.
+        if path not in self.failed_legacy:
+            self._record(path, before_file, snapshot.incomplete)
+            if self.inventory is not None and read_result is snapshot:
+                self.records[self.index_keys[path]][1] = snapshot.counts
         generation = self.generation(source)
         owner = (opaque_key(self.secret, "grok-v1-session", path.parent.name), "legacy")
         facts = [
@@ -2411,6 +2555,7 @@ class UsageScanner:
                 utc_hour(ev["t"])
 
     def _scan_grok(self, observed: str) -> tuple[list[UsageFact], list[SourceObservation], str]:
+        self.failed_legacy = set()
         unified = self._grok_host_usage_files()
         root = self.home / ".grok/sessions"
         host_root = self.home / ".grok/agent-host/sessions"
@@ -2500,7 +2645,7 @@ class UsageScanner:
                 incomplete += 1
                 if session_key in retired_sessions:
                     failed_retired.add(session_key)
-                self.retry = True
+                self.recheck = True
                 logger.warning("skipping unreadable Grok host usage file (%s)", type(exc).__name__)
                 continue
             if not self.v2 and v1_session_kinds.get(session) == "unified":
@@ -2610,6 +2755,10 @@ class UsageScanner:
                 if generation is None:
                     incomplete += 1
                     continue
+                if self.v2 and self._rejected(source):
+                    sources.append(source)
+                    incomplete += int(not file_complete)
+                    continue
                 # New legacy siblings may require a fresh retirement even
                 # when the unified file itself has not changed.
                 if path in reused_hosts and list(retires) == self.prior.get("retire:" + source.source_key):
@@ -2668,11 +2817,16 @@ class UsageScanner:
                     )
                 except OSError:
                     incomplete += 1
-                    self.retry = True
+                    self.recheck = True
                     logger.warning("skipping unreadable or changing Grok v1 legacy source")
                     continue
                 facts.extend(legacy_facts)
                 if legacy_source is not None:
+                    # This registration (or the first committed legacy fact)
+                    # can change ownership preflight without changing a file.
+                    if (path.parent.name in unified_sessions_on_disk
+                            and v1_session_kinds.get(path.parent.name) != "legacy"):
+                        self.recheck = True
                     sources.append(legacy_source)
                 incomplete += legacy_inc
 
@@ -2850,7 +3004,7 @@ class UsageScanner:
                 rows = self._antigravity_rows(path)
             except (OSError, sqlite3.Error) as error:
                 incomplete += 1
-                self.retry = True
+                self.recheck = True
                 logger.warning("skipping unreadable AntiGravity database (%s)", type(error).__name__)
                 continue
             complete = True

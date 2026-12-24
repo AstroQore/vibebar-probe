@@ -1,6 +1,7 @@
 """Synthetic regression checks for the long-lived scanner and its SQLite consumer."""
 from contextlib import closing
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -440,8 +441,8 @@ class IncrementalTests(unittest.TestCase):
             with patch.object(scanner, "_usage_jsonl", wraps=scanner._usage_jsonl) as reads:
                 result, facts = self.scan(commit=commit)
             touched = {call.args[0] for call in reads.call_args_list}
+            self.assertEqual(touched, set(self.paths.values()))
             if not commit:
-                self.assertEqual(touched, set(self.paths.values()))
                 self.assertEqual(len(facts), 6)
             self.assertNotIn("error", result.statuses.values())
         self.assertEqual(self.local.db.execute("SELECT count(*) FROM events").fetchone()[0], 9)
@@ -455,3 +456,211 @@ class IncrementalTests(unittest.TestCase):
         result, facts = self.scan()
         self.assertEqual(result.statuses["claude"], "ok")
         self.assertEqual([f.input_tokens for f in facts], [3])
+
+    def test_retry_discards_replaced_partial_source_plan(self):
+        a = self.paths["claude"]
+        b = a.with_name("second.jsonl")
+        b.write_text(line("claude", 4))
+        self.scan()
+        replacement = self.root / "new"
+        replacement.write_text(line("claude", 8) + "{")
+        replacement.replace(a)
+        with b.open("a") as stream:
+            stream.write(line("claude", 5))
+        original = scanner._usage_jsonl
+
+        def race(path, markers, read, *args, **kwargs):
+            yield from original(path, markers, read, *args, **kwargs)
+            if path == b and read.start:
+                with b.open("a") as stream:
+                    stream.write(line("claude", 6))
+
+        with patch.object(scanner, "_usage_jsonl", race):
+            self.scan()
+        for _ in range(2):
+            rows = self.local.db.execute("SELECT body FROM events WHERE harness='claudeCode'")
+            self.assertEqual(sorted(json.loads(body)["in"] for body, in rows), [3, 4, 5, 6])
+            self.scan()
+
+    def test_legacy_retry_rolls_back_unconfirmed_growth(self):
+        path = self.paths["claude"]
+        original = scanner._usage_jsonl
+        with closing(ProbeState(self.root / "legacy.db")) as state:
+            self.scan(legacy=state)
+            with path.open("a") as stream:
+                stream.write(line("claude", 8))
+
+            def rollback(path, markers, read, *args, **kwargs):
+                yield from original(path, markers, read, *args, **kwargs)
+                if read.start:
+                    path.write_text(line("claude", 3))
+
+            with patch.object(scanner, "_usage_jsonl", rollback):
+                self.scan(legacy=state)
+            self.assertEqual(state.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 3)
+            self.assertEqual(state.connection.execute("SELECT max(generation) FROM sources").fetchone()[0], 1)
+
+    def test_hardlink_truncated_partial_retries_rejected_generation(self):
+        path = self.paths["claude"]
+        path.write_text("".join(line("claude", n) for n in (3, 4, 5)))
+        os.link(path, path.with_name("second.jsonl"))
+        self.scan()
+        path.write_text(line("claude", 8) + "{")
+        counts = []
+        for _ in range(4):
+            self.scan()
+            counts.append(self.local.db.execute(
+                "SELECT count(*) FROM events WHERE harness='claudeCode'").fetchone()[0])
+        self.assertEqual(counts, [3, 4, 4, 4])
+
+    def test_rejected_duplicate_cannot_displace_valid_owner(self):
+        owner = self.paths["claude"]
+        other = owner.with_name("second.jsonl")
+
+        def shared(n, side):
+            row = json.loads(line("claude", n))
+            row["message"]["id"] = "example"
+            row.update(requestId="same", isSidechain=side)
+            return json.dumps(row) + "\n"
+
+        owner.write_text(shared(3, True))
+        other.write_text(line("claude", 4))
+        self.scan()
+        replacement = self.root / "new"
+        replacement.write_text(shared(8, False) + "{")
+        replacement.replace(other)
+        for cache in (self.cache, scanner.ScanCache()):
+            self.cache = cache
+            self.scan()
+            rows = self.local.db.execute("SELECT body FROM events WHERE harness='claudeCode'")
+            self.assertEqual(sorted(json.loads(body)["in"] for body, in rows), [3, 4])
+
+    def test_restore_previous_commit_same_ledger(self):
+        import sqlite3
+        with closing(ProbeState(self.root / "legacy.db")) as state:
+            for legacy in (state, None):
+                db = state.connection if legacy else self.local.db
+                with closing(sqlite3.connect(":memory:")) as snapshot:
+                    db.backup(snapshot)
+                    self.assertEqual(len(self.scan(legacy=legacy)[1]), 3)
+                    self.assertFalse(self.scan(legacy=legacy)[1])
+                    snapshot.backup(db)
+                    self.assertEqual(len(self.scan(legacy=legacy)[1]), 3)
+                    self.assertFalse(self.scan(legacy=legacy)[1])
+
+    def test_unreadable_sibling_retries_in_isolation(self):
+        path = self.paths["claude"]
+        for i in range(49):
+            path.with_name(f"other-{i}.jsonl").write_text(line("claude", 4))
+        original = scanner._open_regular
+        with patch.object(scanner, "_open_regular", lambda p: None if p == path else original(p)):
+            self.scan()
+            with patch.object(scanner, "_usage_jsonl", wraps=scanner._usage_jsonl) as reads:
+                result, facts = self.scan()
+            self.assertEqual(result.statuses["claude"], "error")
+            self.assertEqual([c.args[0] for c in reads.call_args_list], [path])
+            self.assertFalse(facts)
+        self.assertEqual([f.input_tokens for f in self.scan()[1]], [3])
+
+    def test_index_close_ignores_disk_full(self):
+        index = scanner._Receipts(self.root, 1)
+        with patch.object(index.stream, "close", side_effect=OSError(errno.ENOSPC, "full")):
+            index.__del__()
+
+    def test_legacy_grok_preflight_replays_skips_once(self):
+        path = self.paths["grok"]
+        path.write_text("")
+        with closing(ProbeState(self.root / "legacy.db")) as state:
+            self.scan(legacy=state)
+            host = self.home / ".grok/agent-host/sessions/example/usage.json"
+            host.parent.mkdir(parents=True)
+            host.write_text('{"sessionId":"example","turns":[]}')
+            path.write_text('{"totalTokens":bad}\n' + line("grok", 5))
+            self.assertEqual(self.scan(legacy=state)[0].skipped_events, 1)
+            for i in range(2):
+                host.touch()
+                self.assertEqual(self.scan(legacy=state)[0].skipped_events, 1)
+
+    def test_shared_append_uses_committed_span_and_new_clock(self):
+        self.cache = scanner.ScanCache(index_bytes=1)
+        path = self.paths["claude"]
+        row = json.loads(line("claude", 3))
+        del row["timestamp"]
+        row["requestId"] = "example"
+        row["message"]["id"] = "message"
+        path.write_text(json.dumps(row) + "\n")
+        os.utime(path, (1893499100,) * 2)
+        self.scan()
+        with path.open("a") as stream:
+            row["requestId"] = "second"
+            stream.write(json.dumps(row) + "\n")
+        os.utime(path, (1893499300,) * 2)
+        with patch.object(scanner, "_usage_jsonl", wraps=scanner._usage_jsonl) as reads:
+            _, facts = self.scan()
+        self.assertGreater(reads.call_args.args[2].start, 0)
+        self.assertEqual([f.occurred_at for f in facts], [scanner.timestamp(1893499300)] * 2)
+
+    def test_spill_failure_retries_without_index(self):
+        path = self.paths["claude"]
+        row = json.loads(line("claude", 8))
+        row["requestId"] = "example"
+        row["message"]["id"] = "message"
+        path.write_text(json.dumps(row) + "\n")
+        with patch.object(scanner._Receipts, "write", side_effect=OSError(errno.ENOSPC, "full")):
+            self.assertEqual(len(self.scan()[1]), 3)
+        self.assertEqual(self.local.db.execute("SELECT count(*) FROM events").fetchone()[0], 3)
+        self.scan()
+        self.assertEqual(self.local.db.execute("SELECT count(*) FROM events").fetchone()[0], 3)
+
+    def test_same_writer_fresh_v2_ledger_replays_sources(self):
+        self.scan()
+        old_id = self.local.source_plan().ledger_id
+        with Local(self.root / "other.db") as other:
+            self.local = other
+            self.assertNotEqual(self.local.source_plan().ledger_id, old_id)
+            self.assertEqual(len(self.scan()[1]), 3)
+            self.assertFalse(self.scan()[1])
+
+    def test_grok_legacy_pin_refreshes_idle_diagnostics(self):
+        host = self.home / ".grok/agent-host/sessions/example/usage.json"
+        host.parent.mkdir(parents=True)
+        host.write_text(json.dumps({"sessionId": "example", "turns": [{
+            "turnId": "example", "endedAt": "2030-01-01T12:00:00Z",
+            "primaryModelId": "example", "inputTokens": 3,
+        }]}))
+        with closing(ProbeState(self.root / "legacy.db")) as state:
+            self.assertEqual(self.scan(legacy=state)[0].skipped_events, 1)
+            for _ in range(2):
+                result, facts = self.scan(legacy=state)
+                self.assertEqual(result.skipped_events, 0)
+                self.assertFalse(facts)
+
+    def test_legacy_unreadable_grok_retries_only_failed_file(self):
+        path = self.paths["grok"]
+        sibling = path.parent.parent / "sibling/updates.jsonl"
+        sibling.parent.mkdir()
+        sibling.write_text(line("grok", 5))
+        original = scanner._open_regular
+        with closing(ProbeState(self.root / "legacy.db")) as state:
+            with patch.object(scanner, "_open_regular", lambda p: None if p == path else original(p)):
+                self.scan(legacy=state)
+                with patch.object(scanner, "_usage_jsonl", wraps=scanner._usage_jsonl) as reads:
+                    result, facts = self.scan(legacy=state)
+                self.assertEqual(result.statuses["grok"], "error")
+                self.assertEqual([c.args[0] for c in reads.call_args_list], [path])
+                self.assertFalse(facts)
+            self.assertEqual([f.total_only_tokens for f in self.scan(legacy=state)[1]], [3])
+
+    def test_legacy_unacknowledged_append_keeps_sibling_receipts(self):
+        self.cache = scanner.ScanCache(max_bytes=1, index_bytes=1)
+        path = self.paths["claude"]
+        path.with_name("sibling.jsonl").write_text(line("claude", 4))
+        with closing(ProbeState(self.root / "legacy.db")) as state:
+            self.scan(legacy=state)
+            with path.open("a") as stream:
+                stream.write(line("claude", 8))
+            for commit in (False, True):
+                with patch.object(scanner, "_usage_jsonl", wraps=scanner._usage_jsonl) as reads:
+                    self.scan(legacy=state, commit=commit)
+                self.assertEqual([c.args[0] for c in reads.call_args_list], [path])
+            self.assertEqual(state.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 5)

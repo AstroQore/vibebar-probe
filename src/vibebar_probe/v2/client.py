@@ -853,7 +853,7 @@ class Writer:
             store(result.facts)
             skipped = result.skipped_events + self.local.ingest(
                 read(), cutoff, plan=sources_plan, sources=result.sources)
-        if getattr(self, "scan_cache", None) is not None and skipped == result.skipped_events:
+        if getattr(self, "scan_cache", None) is not None and skipped == result.skipped_events and sources_plan.accepted:
             self.scan_cache.acknowledge()
         sources = {HARNESSES[tool]: value for tool, value in result.statuses.items()}
         with self.local.db:
