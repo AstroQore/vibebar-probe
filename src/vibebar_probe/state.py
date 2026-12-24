@@ -91,14 +91,21 @@ class ProbeState:
                 ON outbox(delivered_at, next_attempt_at, sequence);
             CREATE TABLE IF NOT EXISTS grok_v1_sessions (
                 session_key TEXT PRIMARY KEY,
-                kind TEXT NOT NULL CHECK (kind IN ('legacy', 'unified'))
+                kind TEXT NOT NULL CHECK (kind IN ('legacy', 'unified')),
+                fact_backed INTEGER NOT NULL DEFAULT 0
             );
             """
         )
-        self.connection.execute(
-            "INSERT OR IGNORE INTO metadata(key, value) VALUES('next_sequence', '1')"
-        )
-        self.connection.commit()
+        with self.connection:
+            self.connection.execute(
+                "INSERT OR IGNORE INTO metadata(key, value) VALUES('next_sequence', '1')"
+            )
+            # Earlier builds could pin a session before recording its usage.
+            columns = self.connection.execute("PRAGMA table_info(grok_v1_sessions)")
+            if not any(column["name"] == "fact_backed" for column in columns):
+                self.connection.execute(
+                    "ALTER TABLE grok_v1_sessions ADD COLUMN fact_backed INTEGER NOT NULL DEFAULT 0"
+                )
 
     def has_source(self, source_key: str) -> bool:
         return (
@@ -109,10 +116,12 @@ class ProbeState:
             is not None
         )
 
-    def _has_source_operations(self, source_key: str) -> bool:
+    def _has_source_usage(self, source_key: str) -> bool:
         return (
             self.connection.execute(
-                "SELECT 1 FROM operations WHERE instr(operation_json, ?) > 0 LIMIT 1",
+                """SELECT 1 FROM operations
+                   WHERE instr(operation_json, '"op":"usage_upsert"') > 0
+                     AND instr(operation_json, ?) > 0 LIMIT 1""",
                 ('"source_key":"' + source_key + '"',),
             ).fetchone()
             is not None
@@ -126,39 +135,34 @@ class ProbeState:
         unified_source_keys: tuple[str, ...] = (),
     ) -> str | None:
         row = self.connection.execute(
-            "SELECT kind FROM grok_v1_sessions WHERE session_key = ?",
+            "SELECT kind, fact_backed FROM grok_v1_sessions WHERE session_key = ?",
             (session_key,),
         ).fetchone()
-        if row is not None:
+        if row is not None and row["fact_backed"]:
             return str(row["kind"])
 
-        inferred: str | None = None
-        if any(self._has_source_operations(key) for key in legacy_source_keys):
-            inferred = "legacy"
-        elif any(self._has_source_operations(key) for key in unified_source_keys):
-            inferred = "unified"
-        elif any(self.has_source(key) for key in legacy_source_keys):
-            inferred = "legacy"
-        elif any(self.has_source(key) for key in unified_source_keys):
-            inferred = "unified"
-
-        if inferred is not None:
-            return self.pin_grok_v1_session(session_key, inferred)
+        source_keys = {"legacy": legacy_source_keys, "unified": unified_source_keys}
+        # Preserve the previous choice if a retained usage operation verifies it.
+        kinds = ("legacy", "unified")
+        if row is not None and row["kind"] == "unified":
+            kinds = ("unified", "legacy")
+        for kind in kinds:
+            if any(self._has_source_usage(key) for key in source_keys[kind]):
+                with self.connection:
+                    return self._record_grok_v1_owner(session_key, kind)
         return None
 
-    def pin_grok_v1_session(self, session_key: str, kind: str) -> str:
-        if kind not in ("legacy", "unified"):
-            raise ValueError("unsupported Grok v1 session kind")
-        with self.connection:
-            self.connection.execute(
-                "INSERT OR IGNORE INTO grok_v1_sessions(session_key, kind) VALUES(?, ?)",
-                (session_key, kind),
-            )
-            row = self.connection.execute(
-                "SELECT kind FROM grok_v1_sessions WHERE session_key = ?",
-                (session_key,),
-            ).fetchone()
-        return str(row["kind"]) if row is not None else kind
+    def _record_grok_v1_owner(self, session_key: str, kind: str) -> str:
+        self.connection.execute(
+            """INSERT INTO grok_v1_sessions(session_key, kind, fact_backed) VALUES(?, ?, 1)
+               ON CONFLICT(session_key) DO UPDATE SET kind = excluded.kind, fact_backed = 1
+               WHERE grok_v1_sessions.fact_backed = 0""",
+            (session_key, kind),
+        )
+        return str(self.connection.execute(
+            "SELECT kind FROM grok_v1_sessions WHERE session_key = ?",
+            (session_key,),
+        ).fetchone()["kind"])
 
     def register_source(self, source: SourceObservation, observed_at: int | None = None) -> int | None:
         now = int(time.time()) if observed_at is None else observed_at
@@ -224,8 +228,16 @@ class ProbeState:
 
     def record_facts(self, facts: tuple[UsageFact, ...] | list[UsageFact]) -> int:
         changed = 0
+        owners: dict[str, str] = {}
         with self.connection:
             for fact in facts:
+                if fact.grok_v1_owner is not None:
+                    session_key, kind = fact.grok_v1_owner
+                    if session_key not in owners:
+                        # Commit the pin only if its accompanying fact is recorded.
+                        owners[session_key] = self._record_grok_v1_owner(session_key, kind)
+                    if owners[session_key] != kind:
+                        continue
                 operation = fact.operation()
                 rendered = canonical_json(operation).decode("utf-8")
                 row = self.connection.execute(

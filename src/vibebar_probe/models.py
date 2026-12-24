@@ -33,6 +33,8 @@ class UsageFact:
     session_pseudonym: str | None = None
     cache_creation_1h_tokens: int = 0
     request_status: str | None = None
+    # Local ledger metadata, omitted by operation().
+    grok_v1_owner: tuple[str, str] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         token_counts = (

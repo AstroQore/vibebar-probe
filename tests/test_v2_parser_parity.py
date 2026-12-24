@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from test_probe import proto_field as f
 from vibebar_probe.canonical import canonical_json
-from vibebar_probe.scanner import UsageScanner, _decode_antigravity_turn, validate_state_directory
+from vibebar_probe.scanner import UsageScanner, _decode_antigravity_turn, opaque_key, validate_state_directory
 from vibebar_probe.state import ProbeState
 from vibebar_probe.v2.local import Local
 from vibebar_probe.v2.usage import validate_hour
@@ -622,6 +622,128 @@ class ParserParityTests(unittest.TestCase):
                 "model-b": "AFj5zvXAhTzPshU2LZasy113QHH77YSTnc_C_Wtb9K8",
             },
         )
+
+    @staticmethod
+    def _write_grok_v1_legacy_turn(home, session_id):
+        path = home / ".grok/sessions" / session_id / "updates.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "_meta": {"totalTokens": 17, "agentTimestampMs": EPOCH * 1000},
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "turn_completed",
+                    "usage": {"modelUsage": {"grok-4": {"inputTokens": 13, "outputTokens": 4}}},
+                },
+            },
+        }) + "\n", encoding="utf-8")
+        return path
+
+    def test_v1_grok_registration_without_usage_does_not_own_session(self):
+        db_path = str(self.root / "probe.sqlite3")
+        for suffix, turns in (
+            ("empty", []),
+            ("incomplete", [{"turnId": "missing-usage", "endedAt": "2030-01-01T12:00:00Z",
+                             "modelUsage": []}]),
+        ):
+            with self.subTest(suffix=suffix):
+                session_id = "session-" + suffix
+                host_path = self._write_grok_host_usage(self.root, session_id, turns)
+                with closing(ProbeState(db_path)) as state:
+                    scan = UsageScanner(self.config, bytes(32), state.register_source,
+                                        state_directory=self.root).scan()
+                    self.assertFalse(scan.facts)
+                    self.assertTrue(state.has_source(scan.sources[0].source_key))
+                    if suffix == "incomplete":
+                        state.connection.executescript("""
+                            DROP TABLE grok_v1_sessions;
+                            CREATE TABLE grok_v1_sessions (
+                                session_key TEXT PRIMARY KEY, kind TEXT NOT NULL
+                            );
+                        """)
+                        with state.connection:
+                            state.connection.execute(
+                                "INSERT INTO grok_v1_sessions VALUES (?, 'unified')",
+                                (opaque_key(bytes(32), "grok-v1-session", session_id),),
+                            )
+                legacy_path = self._write_grok_v1_legacy_turn(self.root, session_id)
+                with closing(ProbeState(db_path)) as state:
+                    scan = UsageScanner(self.config, bytes(32), state.register_source,
+                                        state_directory=self.root).scan()
+                    state.record_facts(scan.facts)
+                    self.assertEqual([(fact.total_only_tokens or fact.input_tokens) for fact in scan.facts], [17])
+                host_path.unlink()
+                legacy_path.unlink()
+
+    def test_v1_grok_fully_deduplicated_unified_source_leaves_legacy_eligible(self):
+        turns = [{
+            "turnId": "shared-turn",
+            "endedAt": "2030-01-01T12:00:00Z",
+            "modelUsage": {"grok-4": {"inputTokens": 7, "outputTokens": 2}},
+        }]
+        self._write_grok_host_usage(self.root, "first-session", turns)
+        self._write_grok_host_usage(self.root, "second-session", turns)
+        with closing(ProbeState(str(self.root / "probe.sqlite3"))) as state:
+            def scan():
+                return UsageScanner(self.config, bytes(32), state.register_source,
+                                    state_directory=self.root).scan()
+
+            before = scan()
+            self.assertEqual(state.record_facts(before.facts), 1)
+            duplicate = next(source for source in before.sources
+                             if source.source_key != before.facts[0].source_key)
+            self._write_grok_v1_legacy_turn(self.root, Path(duplicate.path).parent.name)
+            for expected_changes in (1, 0):
+                after = scan()
+                self.assertCountEqual([(fact.total_only_tokens or fact.input_tokens) for fact in after.facts], [7, 17])
+                self.assertEqual(state.record_facts(after.facts), expected_changes)
+
+    def test_v1_grok_fact_write_failure_rolls_back_ownership_and_retries(self):
+        for failing_format in ("unified", "legacy"):
+            with self.subTest(failing_format=failing_format), tempfile.TemporaryDirectory(dir=self.root) as temp:
+                home = Path(temp)
+                config = SimpleNamespace(home_directory=temp, codex_service_tier=None)
+                db_path = str(home / "probe.sqlite3")
+                session_id = "changing-session"
+                other_session = "other-unified-session"
+                turns = [{
+                    "turnId": "first-turn",
+                    "endedAt": "2030-01-01T12:00:00Z",
+                    "modelUsage": {"grok-4": {"inputTokens": 7, "outputTokens": 2}},
+                }]
+                if failing_format == "unified":
+                    source = self._write_grok_host_usage(home, session_id, turns)
+                else:
+                    source = self._write_grok_v1_legacy_turn(home, session_id)
+
+                with closing(ProbeState(db_path)) as state:
+                    # Abort the actual INSERT after scan-time source registration.
+                    state.connection.executescript("""
+                        CREATE TEMP TRIGGER fail_usage BEFORE INSERT ON operations
+                        WHEN NEW.operation_json LIKE '%"op":"usage_upsert"%'
+                        BEGIN SELECT RAISE(ABORT, 'injected usage write failure'); END;
+                    """)
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, "injected usage write failure"):
+                        UsageScanner(config, bytes(32), state.register_source,
+                                     state_directory=home).scan(consume=state.record_facts)
+
+                with closing(ProbeState(db_path)) as state:
+                    self.assertEqual(state.connection.execute("SELECT COUNT(*) FROM operations").fetchone()[0], 0)
+                    self.assertEqual(state.connection.execute("SELECT COUNT(*) FROM grok_v1_sessions").fetchone()[0], 0)
+                    if failing_format == "unified":
+                        self._write_grok_host_usage(home, session_id, [])
+                        self._write_grok_v1_legacy_turn(home, session_id)
+                        self._write_grok_host_usage(home, other_session, turns)
+                    else:
+                        source.unlink()
+                        self._write_grok_host_usage(home, session_id, turns)
+                        self._write_grok_v1_legacy_turn(home, "other-legacy-session")
+                    for expected_changes in (2, 0):
+                        retry = UsageScanner(config, bytes(32), state.register_source,
+                                             state_directory=home).scan()
+                        self.assertCountEqual([(fact.total_only_tokens or fact.input_tokens) for fact in retry.facts], [7, 17])
+                        self.assertEqual(state.record_facts(retry.facts), expected_changes)
+                    self.assertEqual(state.connection.execute("SELECT COUNT(*) FROM operations").fetchone()[0], 2)
 
     def test_v1_keeps_registered_legacy_grok_session_and_ignores_unified_file(self):
         session_id = "11111111-2222-4333-8444-555555555555"

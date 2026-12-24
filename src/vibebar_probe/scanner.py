@@ -1582,6 +1582,7 @@ class UsageScanner:
             _skip_source("grok", source, error)
             return [], source, 1
         facts: list[UsageFact] = []
+        owner = (opaque_key(self.secret, "grok-v1-session", path.parent.name), "legacy")
         previous: int | None = None
         previous_offset = -1
         for epoch, offset, total, model in sorted(snapshots):
@@ -1604,6 +1605,7 @@ class UsageScanner:
                     self._bounded_text(model, 128),
                     total_only_tokens=delta,
                     accounting="total_only_estimate",
+                    grok_v1_owner=owner,
                 )
             )
         return facts, source, int(read.incomplete)
@@ -1626,12 +1628,6 @@ class UsageScanner:
             legacy_source_keys=legacy_keys,
             unified_source_keys=unified_keys,
         )
-
-    def _pin_grok_v1_session(self, session_id: str, kind: str) -> None:
-        state = getattr(self.generation, "__self__", None)
-        pin = getattr(state, "pin_grok_v1_session", None)
-        if callable(pin):
-            pin(opaque_key(self.secret, "grok-v1-session", session_id), kind)
 
     def _is_retired_v2_source(self, source_key: str) -> bool:
         is_retired = getattr(getattr(self.generation, "__self__", None), "is_retired", None)
@@ -1744,9 +1740,8 @@ class UsageScanner:
                 if sid not in unified_sessions_on_disk:
                     incomplete += 1
                 continue
-            if sid in migrated:
-                if self.v2:
-                    retired_by_session[sid].add(legacy_key)
+            if self.v2 and sid in migrated:
+                retired_by_session[sid].add(legacy_key)
             else:
                 active_legacy.append(path)
         if self.v2:
@@ -1766,7 +1761,11 @@ class UsageScanner:
             dirty = [False]
             ordered_files = sorted(
                 candidate_files,
-                key=lambda path: self._grok_ownership_key(path, first_seen, dirty),
+                # In v1, decide legacy fallback after unified turn deduplication.
+                key=lambda path: (
+                    not self.v2 and path not in parsed_unified,
+                    self._grok_ownership_key(path, first_seen, dirty),
+                ),
             )
             if dirty[0] and not self._save_grok_first_seen(first_seen):
                 incomplete += 1
@@ -1776,6 +1775,7 @@ class UsageScanner:
         facts: list[UsageFact] = []
         sources: list[SourceObservation] = []
         seen: set[str] = set()
+        v1_unified_with_facts: set[str] = set()
         for path in ordered_files:
             if path in parsed_unified:
                 session, rows, file_complete = parsed_unified[path]
@@ -1789,6 +1789,9 @@ class UsageScanner:
                     incomplete += 1
                     continue
                 session_pseudonym = self._session("grok", session, source)
+                owner = None if self.v2 else (
+                    opaque_key(self.secret, "grok-v1-session", session), "unified"
+                )
                 session_facts: list[UsageFact] = []
                 for row in rows:
                     turn_id = row["turn_id"]
@@ -1811,13 +1814,14 @@ class UsageScanner:
                         portable_id=self._native_id("grokBuild", event_id=turn_id, model=model),
                         session_pseudonym=session_pseudonym,
                         request_status="succeeded",
+                        grok_v1_owner=owner,
                     )
                     if fact.event_key not in seen:
                         seen.add(fact.event_key)
                         session_facts.append(fact)
                 facts.extend(session_facts)
                 if not self.v2 and session_facts:
-                    self._pin_grok_v1_session(session, "unified")
+                    v1_unified_with_facts.add(session)
                 sources.append(replace(source, complete=file_complete))
                 if not file_complete:
                     incomplete += 1
@@ -1827,11 +1831,9 @@ class UsageScanner:
                 if legacy_source is not None:
                     sources.append(legacy_source)
                 incomplete += legacy_inc
-            else:
+            elif path.parent.name not in v1_unified_with_facts:
                 legacy_facts, legacy_source, legacy_inc = self._scan_one_grok_legacy_v1(path, observed)
                 facts.extend(legacy_facts)
-                if legacy_facts:
-                    self._pin_grok_v1_session(path.parent.name, "legacy")
                 sources.append(legacy_source)
                 incomplete += legacy_inc
 
