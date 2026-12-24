@@ -123,6 +123,39 @@ class IncrementalTests(unittest.TestCase):
         _, facts = self.scan()
         self.assertEqual(sorted(f.input_tokens for f in facts), [1, 8])
 
+    def test_append_and_truncate_during_prefix_verification(self):
+        path = self.paths["claude"]
+        self.scan()
+        original = scanner._prefix_hash
+
+        def append(n):
+            with path.open("a") as stream:
+                stream.write(line("claude", n))
+
+        def concurrent_append(*args):
+            digest = original(*args)
+            append(9)
+            return digest
+
+        append(7)
+        with patch.object(scanner, "_prefix_hash", concurrent_append):
+            result, facts = self.scan()
+        self.assertEqual(result.statuses["claude"], "ok")
+        self.assertEqual(sorted(f.input_tokens for f in facts), [3, 7])
+        with patch.object(scanner, "_prefix_hash", wraps=original) as check:
+            self.assertEqual(sorted(f.input_tokens for f in self.scan()[1]), [3, 7, 9])
+            check.assert_called_once()
+
+        def concurrent_truncate(*args):
+            path.write_text(line("claude", 2))
+            return original(*args)
+
+        append(4)
+        with patch.object(scanner, "_prefix_hash", concurrent_truncate):
+            result, facts = self.scan()
+        self.assertEqual(result.statuses["claude"], "ok")
+        self.assertEqual([f.input_tokens for f in facts], [2])
+
     def test_retry_partial_line_and_metadata_invalidation(self):
         self.scan(commit=False)
         self.assertEqual(len(self.scan()[1]), 3)

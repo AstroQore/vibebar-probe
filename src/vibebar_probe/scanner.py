@@ -394,15 +394,20 @@ def _usage_jsonl(path, markers, read, guard=None, *, tool=None, v2=True):
         with os.fdopen(descriptor, "rb") as handle:
             info = os.fstat(handle.fileno())
             identity = f"{info.st_dev}:{info.st_ino}"
-            if read.start and _signature(info) != read.checkpoint[0]:
+            expected = read.checkpoint[0] if read.checkpoint else _signature(info)
+            actual = _signature(info)
+            if read.start and actual != expected and not _grew(expected, actual):
                 raise ParserError("source changed while resuming")
+            # Freeze the end offset. A concurrent append belongs to the next
+            # pass, even if prefix verification took longer than the write.
+            limit = expected[2] if _grew(expected, actual) else info.st_size
             handle.seek(read.start)
             scratch = None
             while True:
                 if guard and guard.stopping:
                     raise ScanStopped()
                 offset = handle.tell()
-                line = handle.readline(soft_limit + 1)
+                line = handle.readline(min(soft_limit + 1, limit - offset))
                 if not line:
                     return
                 large = len(line) > soft_limit
@@ -414,7 +419,7 @@ def _usage_jsonl(path, markers, read, guard=None, *, tool=None, v2=True):
                     while not line.endswith(b"\n"):
                         if guard and guard.stopping:
                             raise ScanStopped()
-                        line = handle.readline(64 * 1024)
+                        line = handle.readline(min(64 * 1024, limit - handle.tell()))
                         if not line:
                             read.incomplete = True
                             read.partial = offset
@@ -872,6 +877,10 @@ class ScanCache:
             self.weight += entry.weight
 
 
+def _grew(previous, current):
+    return previous[:2] == current[:2] and current[2] > previous[2]
+
+
 def _prefix_hash(path, size, guard):
     """Growth alone cannot distinguish append from truncate and regrow."""
     descriptor = _open_regular(path)
@@ -884,7 +893,7 @@ def _prefix_hash(path, size, guard):
                 raise ScanStopped()
             block = stream.read(min(size, 256 * 1024))
             if not block:
-                raise ParserError("source shortened during prefix verification")
+                return None  # A readable rewrite invalidates the checkpoint.
             digest.update(block)
             size -= len(block)
     return digest
@@ -1074,10 +1083,10 @@ class UsageScanner:
         if old and old.context == context:
             start = old.signature[2] if old.partial is None else old.partial
             if signature != old.signature:
-                if signature[:2] != old.signature[:2] or signature[2] <= old.signature[2]:
+                if not _grew(old.signature, signature):
                     return None
                 digest = _prefix_hash(path, start, self.scan_guard)
-                if digest.digest() != old.prefix_digest:
+                if digest is None or digest.digest() != old.prefix_digest:
                     return None
                 read.digest = digest
             read.previous = old
@@ -1099,7 +1108,8 @@ class UsageScanner:
         if read.unchanged:
             self.cache.put(path, read.previous)
             return
-        if signature == _file_fingerprint(path):
+        current = _file_fingerprint(path)
+        if current == signature or _grew(signature, current):
             entry = _Checkpoint(signature, context, read.digest.digest(), data,
                                 self._delta(before), 1 + weight, read.partial)
             self.cache.put(path, entry)
