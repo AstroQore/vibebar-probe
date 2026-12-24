@@ -156,6 +156,21 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(result.statuses["claude"], "ok")
         self.assertEqual([f.input_tokens for f in facts], [2])
 
+    def test_invalidated_prefix_reparses_through_current_end(self):
+        path = self.paths["claude"]
+        self.scan()
+        path.write_text(line("claude", 3) + line("claude", 4))
+        original = scanner._prefix_hash
+
+        def rebuild(*args):
+            path.write_text("".join(line("claude", n) for n in (5, 6, 7)))
+            return original(*args)
+
+        with patch.object(scanner, "_prefix_hash", rebuild):
+            result, facts = self.scan()
+        self.assertEqual(result.statuses["claude"], "ok")
+        self.assertEqual(sorted(f.input_tokens for f in facts), [5, 6, 7])
+
     def test_retry_partial_line_and_metadata_invalidation(self):
         self.scan(commit=False)
         self.assertEqual(len(self.scan()[1]), 3)

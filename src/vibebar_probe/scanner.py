@@ -398,9 +398,11 @@ def _usage_jsonl(path, markers, read, guard=None, *, tool=None, v2=True):
             actual = _signature(info)
             if read.start and actual != expected and not _grew(expected, actual):
                 raise ParserError("source changed while resuming")
-            # Freeze the end offset. A concurrent append belongs to the next
-            # pass, even if prefix verification took longer than the write.
-            limit = expected[2] if _grew(expected, actual) else info.st_size
+            # Only a verified resume is bounded by the inventory. A fresh
+            # parse must cover the entire version opened after invalidation.
+            limit = expected[2] if read.start else info.st_size
+            if not read.start and read.checkpoint:
+                read.checkpoint = (actual, *read.checkpoint[1:])
             handle.seek(read.start)
             scratch = None
             while True:
