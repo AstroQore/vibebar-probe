@@ -247,6 +247,11 @@ class ProbeState:
                 ),
             )
         else:
+            # Only Grok uses last observation time for ownership decisions.
+            # Avoid a synchronous WAL commit per unchanged sibling.
+            if (source.tool != "grok" and row["file_identity"] == source.file_identity
+                    and source.size == row["size"]):
+                return int(row["generation"])
             replaced = row["file_identity"] != source.file_identity or source.size < row["size"]
             accepted_partial = (not source.complete and replaced and source.tool == "antigravity"
                                 and self.accept_antigravity_partial_replacements

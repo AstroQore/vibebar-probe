@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 import codecs
 import errno
 import hashlib
@@ -236,6 +237,11 @@ def _jsonl(path: Path) -> Iterable[tuple[int, dict[str, Any]]]:
 
 @dataclass
 class UsageRead:
+    start: int = 0
+    partial: int | None = None
+    unchanged: bool = False
+    previous: _Checkpoint | None = None
+    checkpoint: tuple = ()
     skipped: int = 0
     oversized_non_usage: int = 0
     incomplete: bool = False
@@ -381,6 +387,9 @@ def _usage_jsonl(path, markers, read, guard=None, *, tool=None, v2=True):
         with os.fdopen(descriptor, "rb") as handle:
             info = os.fstat(handle.fileno())
             identity = f"{info.st_dev}:{info.st_ino}"
+            if read.start and _signature(info) != read.checkpoint[0]:
+                raise ParserError("source changed while resuming")
+            handle.seek(read.start)
             scratch = None
             while True:
                 if guard and guard.stopping:
@@ -399,6 +408,7 @@ def _usage_jsonl(path, markers, read, guard=None, *, tool=None, v2=True):
                         line = handle.readline(64 * 1024)
                         if not line:
                             read.incomplete = True
+                            read.partial = offset
                             return
                         joined = suffix + line
                         candidate = candidate or any(marker in joined for marker in markers)
@@ -414,6 +424,7 @@ def _usage_jsonl(path, markers, read, guard=None, *, tool=None, v2=True):
                         continue
                 if not line.endswith(b"\n"):
                     read.incomplete = True
+                    read.partial = offset
                     return
                 size = end - offset if large else len(line)
                 key = f"{identity}:{offset}:{size}"
@@ -492,12 +503,12 @@ def _regular_files(root: Path, name: str | None = None, suffix: str | None = Non
     return sorted(set(found))
 
 
-def _observation(tool: str, path: Path, secret: bytes, *, stat=None) -> SourceObservation:
+def _observation(tool: str, path: Path, secret: bytes, *, stat=None, resolved=None) -> SourceObservation:
     stat = path.stat() if stat is None else stat
     return SourceObservation(
         tool=tool,
         path=str(path),
-        source_key=opaque_key(secret, "source", tool, str(path.resolve())),
+        source_key=opaque_key(secret, "source", tool, str(resolved or path.resolve())),
         file_identity=f"{stat.st_dev}:{stat.st_ino}",
         size=stat.st_size,
     )
@@ -510,7 +521,7 @@ class _GrokLegacyRead:
     incomplete: int
 
 
-def _grok_file_signature(stat: os.stat_result) -> tuple[int, int, int, int, int]:
+def _signature(stat: os.stat_result) -> tuple[int, int, int, int, int]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
@@ -762,7 +773,7 @@ def _file_fingerprint(path, *, optional=False):
         raise
     if not S_ISREG(info.st_mode):
         raise OSError("AntiGravity snapshot input is not a regular file")
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return _signature(info)
 
 
 def _database_fingerprint(path):
@@ -797,6 +808,121 @@ def _antigravity_snapshot(path, state_directory, fingerprint):
         yield snapshot, "mode=ro"
 
 
+@dataclass
+class _Checkpoint:
+    signature: tuple
+    context: tuple
+    boundary: bytes
+    data: object
+    counters: tuple
+    weight: int
+    partial: int | None = None
+
+
+class ScanCache:
+    """Process-local only. A checkpoint can replay candidates, never imply a commit."""
+
+    def __init__(self):
+        self.scope = None
+        self.committed = {}
+        self.pending = {}
+        self.entries = {}
+        self.weight = 0
+        self.digests = {}
+        self.metadata = {}
+
+    def begin(self, scope):
+        if scope != self.scope:
+            self.committed.clear()
+            self.entries.clear()
+            self.digests.clear()
+            self.metadata.clear()
+            self.weight = 0
+            self.scope = scope
+        self.pending = {}
+
+    def acknowledge(self):
+        # Called only after the consumer has successfully committed SQLite.
+        self.committed.update(self.pending)
+        self.pending = {}
+
+    def pop(self, path):
+        entry = self.entries.pop(path, None)
+        if entry:
+            self.weight -= entry.weight
+        return entry
+
+    def put(self, path, entry):
+        # Avoid retaining the entire history on large profiles.
+        if self.weight + entry.weight <= 20000:
+            self.entries[path] = entry
+            self.weight += entry.weight
+
+
+def _boundary(path, size):
+    """Check both ends of the previous prefix before trusting apparent growth."""
+    descriptor = _open_regular(path)
+    if descriptor is None:
+        raise ParserError("source unreadable")
+    with os.fdopen(descriptor, "rb") as stream:
+        digest = hashlib.sha256(stream.read(min(4096, size)))
+        stream.seek(max(0, size - 4096))
+        digest.update(stream.read(min(4096, size)))
+        return digest.digest()
+
+
+def _inventory(home, tool, state_directory, guard, stats, directories):
+    """Enumerate only parser inputs. Never follow child symlinks or open files."""
+    roots, names = {
+        "codex": (SOURCE_ROOTS[:2], (".jsonl",)),
+        "claude": (SOURCE_ROOTS[2:4], (".jsonl",)),
+        "grok": (SOURCE_ROOTS[4:6], ("updates.jsonl", "events.jsonl", "summary.json", "signals.json")),
+        "antigravity": (SOURCE_ROOTS[6:], (".db", ".db-wal", ".pb")),
+    }[tool]
+    stamps = {}
+
+    def walk(directory, depth, host):
+        if guard and guard.stopping:
+            raise ScanStopped()
+        if tool == "grok" and not host:
+            # Empty legacy directories still identify paths to retire.
+            directories.append(Path(directory))
+        with os.scandir(directory) as entries:
+            for item in entries:
+                if item.is_dir(follow_symlinks=False):
+                    if depth < (1 if host else 31) and not (host and item.name.startswith(".")):
+                        walk(item.path, depth + 1, host)
+                    continue
+                if host:
+                    if depth != 1 or item.name not in ("usage.json", "meta.json"):
+                        continue
+                elif not (item.name in names if tool == "grok" else item.name.endswith(names)):
+                    continue
+                info = item.stat(follow_symlinks=False)
+                if S_ISREG(info.st_mode):
+                    path = Path(item.path)
+                    stamps[path] = _signature(info)
+                    stats[path] = info
+
+    for root in roots:
+        directory = home / root
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            continue
+        host = root == ".grok/agent-host/sessions"
+        if host and not S_ISDIR(info.st_mode):
+            continue
+        stamps[directory] = (directory.resolve(), info.st_dev, info.st_ino)
+        walk(directory, 0, host)
+    if directories:
+        stamps["legacy_directories"] = frozenset(directories)
+    if tool == "grok" and state_directory:
+        path = state_directory / "grok-ownership.json"
+        stamps[path] = _file_fingerprint(path, optional=True)
+    return stamps
+
+
 class UsageScanner:
     def __init__(
         self,
@@ -809,6 +935,7 @@ class UsageScanner:
         state_directory: Path | None = None,
         antigravity_cache: AntigravityCache | None = None,
         scan_guard: ScanGuard | None = None,
+        scan_cache: ScanCache | None = None,
     ) -> None:
         self.config = config
         self.v2 = v2
@@ -819,9 +946,17 @@ class UsageScanner:
         self.antigravity_cache = antigravity_cache or AntigravityCache()
         self.secret = identifier_secret
         self.generation = generation
+        self.cache = scan_cache or ScanCache()
+        self.incremental = scan_cache is not None
+        self.stats = {}
+        self.resolved = {}
+        self.inventory = None
 
     def scan(self, observed_at: datetime | None = None, *, consume=None) -> ScanResult:
         observed = timestamp(observed_at)
+        self.cache.begin((self.home, self.secret, self.v2, self.config.codex_service_tier, self.state_directory))
+        self.stats.clear()
+        self.resolved.clear()
         self.skipped_events = 0
         self.truncated_fields = 0
         self.inherited_events = 0
@@ -840,6 +975,24 @@ class UsageScanner:
         ):
             if self.scan_guard and self.scan_guard.stopping:
                 raise ScanStopped()
+            stamps = self.inventory = None
+            self.directories = []
+            if self.incremental:
+                try:
+                    stamps = _inventory(self.home, tool, self.state_directory, self.scan_guard,
+                                        self.stats, self.directories)
+                except OSError:
+                    pass  # Let the regular discovery path report partial reads.
+                previous = self.cache.committed.get(tool)
+                if consume is not None and previous and stamps == previous[0]:
+                    statuses[tool] = previous[1]
+                    self.incomplete_sources[tool] = 0
+                    self._add_counts(previous[2])
+                    continue
+                self.cache.committed.pop(tool, None)
+                self.inventory = stamps
+                self.prior = previous[0] if previous else {}
+            before = self._counts()
             try:
                 tool_facts, tool_sources, status = callback(observed)
             except sqlite3.OperationalError as error:
@@ -858,11 +1011,77 @@ class UsageScanner:
                 del tool_facts
                 sources.extend(tool_sources)
                 statuses[tool] = "error" if self.incomplete_sources.get(tool) else status
+                if (consume is not None and stamps is not None and statuses[tool] not in ("error", "locked")
+                        and all(source.complete for source in tool_sources)):
+                    if tool == "grok" and self.state_directory:
+                        store = self.state_directory / "grok-ownership.json"
+                        try:
+                            stamps[store] = _file_fingerprint(store, optional=True)
+                        except OSError:
+                            continue
+                    self.cache.pending[tool] = stamps, status, self._delta(before)
+        if self.incremental:
+            for path in self.cache.entries.keys() - self.stats.keys():
+                self.cache.pop(path)
+            for path in self.cache.digests.keys() - self.stats.keys():
+                del self.cache.digests[path]
+            for path in self.cache.metadata.keys() - self.stats.keys():
+                del self.cache.metadata[path]
         return ScanResult(tuple(facts), tuple(sources), statuses, self.skipped_events, self.truncated_fields, self.inherited_events, self.incomplete_sources, self.omitted_total_only, self.oversized_non_usage,
                           self.scan_guard.counts() if self.scan_guard else {},
                           dict(self.grok_v1_withheld))
 
+    def _counts(self):
+        return (self.skipped_events, self.oversized_non_usage, self.truncated_fields,
+                self.inherited_events, self.omitted_total_only)
+
+    def _delta(self, before):
+        return tuple(a - b for a, b in zip(self._counts(), before))
+
+    def _add_counts(self, delta):
+        (self.skipped_events, self.oversized_non_usage, self.truncated_fields,
+         self.inherited_events, self.omitted_total_only) = (a + b for a, b in zip(self._counts(), delta))
+
+    def _stat(self, path):
+        return self.stats.get(path) or path.stat()
+
+    def _resume(self, path, read, *context):
+        signature = _signature(self._stat(path))
+        read.checkpoint = signature, context, self._counts()
+        old = self.cache.pop(path)
+        if old and old.context == context:
+            size = old.signature[2]
+            if signature == old.signature or (
+                signature[:2] == old.signature[:2] and signature[2] > size
+                and _boundary(path, size) == old.boundary
+            ):
+                read.previous = old
+                read.start = size if old.partial is None else old.partial
+                read.unchanged = signature == old.signature
+                if read.unchanged and old.partial is not None:
+                    read.incomplete = True
+                    read.partial = old.partial
+                self._add_counts(old.counters)
+                return old.data
+        return None
+
+    def _remember(self, path, read, data, weight):
+        signature, context, before = read.checkpoint
+        if read.gaps or read.skipped or self.skipped_events != before[0]:
+            return
+        if read.incomplete and read.partial is None:
+            return
+        if read.unchanged:
+            self.cache.put(path, read.previous)
+            return
+        boundary = _boundary(path, signature[2])
+        if signature == _file_fingerprint(path):
+            entry = _Checkpoint(signature, context, boundary, data, self._delta(before), 1 + weight, read.partial)
+            self.cache.put(path, entry)
+
     def _usage_rows(self, path, tool, read):
+        if read.unchanged:
+            return
         markers = USAGE_MARKERS[tool]
         if tool == "grok" and not self.v2:
             markers += (b'"totalTokens"',)
@@ -876,10 +1095,43 @@ class UsageScanner:
         def incomplete():
             self.incomplete_sources[tool] = self.incomplete_sources.get(tool, 0) + 1
 
-        return _regular_files(root, on_error=incomplete, **options)
+        if self.inventory is None:
+            return _regular_files(root, on_error=incomplete, **options)
+        if root not in self.inventory:
+            return []
+        if options.get("on_directory"):
+            for directory in self.directories:
+                options["on_directory"](directory)
+        # Reuse the idle check's directory walk. Only a previously validated,
+        # unchanged path under the same resolved root can skip resolution.
+        name, suffix = options.get("name"), options.get("suffix")
+        resolved_root = self.inventory[root][0]
+        same_root = self.prior.get(root) == self.inventory[root]
+        files = []
+        for path, signature in self.inventory.items():
+            if not isinstance(path, Path) or path not in self.stats or not path.is_relative_to(root):
+                continue
+            if name and path.name != name or suffix and not path.name.endswith(suffix):
+                continue
+            try:
+                if same_root and self.prior.get(path) == signature:
+                    resolved = resolved_root / path.relative_to(root)
+                else:
+                    resolved = path.resolve()
+                    if not resolved.is_relative_to(resolved_root):
+                        continue
+                self.resolved[path] = resolved
+                files.append(path)
+            except OSError:
+                incomplete()
+        return sorted(files)
+
+    def _resolved(self, path):
+        return self.resolved.get(path) or path.resolve()
 
     def _registered(self, tool, path, *, complete=True, retires=()):
-        source = replace(_observation(tool, path, self.secret), complete=complete, retires=tuple(retires))
+        observation = _observation(tool, path, self.secret, stat=self._stat(path), resolved=self._resolved(path))
+        source = replace(observation, complete=complete, retires=tuple(retires))
         generation = self.generation(source)
         return generation if self.v2 and isinstance(generation, tuple) else (source, generation)
 
@@ -913,8 +1165,11 @@ class UsageScanner:
             key: value for key, value in native.items() if isinstance(value, str) and value
         })
 
-    @staticmethod
-    def _rollout_digest(path):
+    def _rollout_digest(self, path):
+        signature = _signature(self._stat(path))
+        cached = self.cache.digests.get(path)
+        if cached and cached[0] == signature:
+            return cached[1]
         descriptor = _open_regular(path)
         if descriptor is None:
             return None
@@ -923,7 +1178,10 @@ class UsageScanner:
                 digest = hashlib.sha256()
                 for block in iter(lambda: handle.read(65536), b""):
                     digest.update(block)
-                return digest.digest()
+                result = digest.digest()
+                if _file_fingerprint(path) == signature:
+                    self.cache.digests[path] = signature, result
+                return result
         except OSError:
             return None
 
@@ -956,7 +1214,7 @@ class UsageScanner:
             model = "gpt-5"
             running = (0, 0, 0)
             previous: tuple[int, int, int] | None = None
-            mtime = path.stat().st_mtime
+            mtime = self._stat(path).st_mtime
             file_facts: list[UsageFact] = []
             responses: list[UsageFact] = []
             session = self._session("codex", None, source)
@@ -967,6 +1225,11 @@ class UsageScanner:
             current_tier = self.config.codex_service_tier
             read = UsageRead()
             try:
+                saved = self._resume(path, read, source.source_key, generation)
+                if saved:
+                    (model, running, previous, file_facts, responses, session, saw_turn, inherited_cut,
+                     seen_responses, inherited_snapshots, explicit_tiers, signatures, previous_signature,
+                     raw_counts, current_tier) = saved
                 for offset, obj in self._usage_rows(path, "codex", read):
                     payload = obj.get("payload")
                     kind = obj.get("type")
@@ -1130,6 +1393,11 @@ class UsageScanner:
                             session_pseudonym=session if self.v2 else None,
                         )
                     )
+                self._remember(path, read, (
+                    model, running, previous, file_facts, responses, session, saw_turn, inherited_cut,
+                    seen_responses, inherited_snapshots, explicit_tiers, signatures, previous_signature,
+                    raw_counts, current_tier,
+                ), len(raw_counts) + len(signatures) + len(seen_responses))
             except ParserError as error:
                 _skip_source("codex", source, error)
                 incomplete += 1
@@ -1141,6 +1409,8 @@ class UsageScanner:
                 if digest is not None:
                     fingerprints[path.name].add(digest)
             if responses:
+                # Matching can change across an append. Keep the two original streams separate.
+                responses = responses.copy()
                 by_counts = defaultdict(deque)
                 for index, fact in enumerate(responses):
                     by_counts[raw_counts[fact.event_key]].append(index)
@@ -1187,10 +1457,11 @@ class UsageScanner:
             source, generation = self._registered("claude", path)
             if not self.v2:
                 sources.append(source)
-            mtime = path.stat().st_mtime
+            mtime = self._stat(path).st_mtime
             file_candidates: list[tuple[str, _ClaudeCandidate]] = []
             read = UsageRead()
             try:
+                file_candidates = self._resume(path, read, source.source_key, generation) or []
                 for offset, obj in self._usage_rows(path, "claude", read):
                     message = obj.get("message")
                     if obj.get("type") != "assistant" or not isinstance(message, dict):
@@ -1252,6 +1523,7 @@ class UsageScanner:
                         source_key=source.source_key,
                     )
                     file_candidates.append((event_key, candidate))
+                self._remember(path, read, file_candidates, len(file_candidates))
             except ParserError as error:
                 _skip_source("claude", source, error)
                 incomplete += 1
@@ -1277,6 +1549,8 @@ class UsageScanner:
 
     def _grok_host_usage_files(self) -> list[Path]:
         root = self.home / ".grok/agent-host/sessions"
+        if self.inventory is not None:
+            return self._files("grok", root, name="usage.json")
         try:
             root_info = root.lstat()
         except FileNotFoundError:
@@ -1399,12 +1673,12 @@ class UsageScanner:
         self, path: Path, first_seen: dict[str, float], dirty: list[bool]
     ) -> tuple[float, str]:
         try:
-            info = path.stat()
+            info = self._stat(path)
             created = _file_birthtime(info)
             if created is not None:
                 stamp = created
             else:
-                key = opaque_key(self.secret, "grok-first-seen", str(path.resolve()))
+                key = opaque_key(self.secret, "grok-first-seen", str(self._resolved(path)))
                 existing = first_seen.get(key)
                 if existing is not None:
                     stamp = existing
@@ -1481,6 +1755,11 @@ class UsageScanner:
         return earliest
 
     def _parse_grok_host_usage_raw(self, path: Path) -> tuple[str, list[dict[str, Any]], bool]:
+        signature = _signature(self._stat(path))
+        old = self.cache.pop(path)
+        if old and old.signature == signature:
+            self.cache.put(path, old)
+            return old.data
         root = self._read_grok_host_json(path, MAX_GROK_HOST_USAGE_BYTES)
         session = root.get("sessionId")
         if not isinstance(session, str) or session != path.parent.name or not self._valid_event_text(session):
@@ -1557,28 +1836,47 @@ class UsageScanner:
                         "service_tier": "turn-aggregate" if calls > 1 else None,
                     }
                 )
-        return session, parsed_rows, complete
+        result = session, parsed_rows, complete
+        if (complete and signature == _file_fingerprint(path) and len(session) <= 256
+                and all(len(row["turn_id"]) <= 256 for row in parsed_rows)):
+            self.cache.put(path, _Checkpoint(signature, (), b"", result, (), len(parsed_rows) + 1))
+        return result
+
+    def _grok_metadata(self, path):
+        # A sibling update can change attribution or the fork boundary for
+        # every turn. Keep only the parsed clocks, model and timeline.
+        directory = path.parent
+        signature = tuple(_signature(self.stats[directory / name]) if directory / name in self.stats else None
+                          for name in ("summary.json", "signals.json", "events.jsonl"))
+        cached = self.cache.metadata.get(path)
+        if cached and cached[0] == signature:
+            return cached[1]
+        created, fork = self._grok_summary_date(directory) if self.v2 else (None, False)
+        fallback = self._grok_session_model(directory)
+        timeline = []
+        if not self.v2 or fallback is None:
+            try:
+                timeline = self._grok_timeline(directory)
+            except (ParserError, OSError, ValueError, OverflowError):
+                pass
+        if self.v2 and not fallback and timeline:
+            fallback = timeline[-1][1]
+        result = (int(created) if fork and created is not None else None,
+                  fallback or "grok-build", [] if self.v2 else timeline)
+        if (self.incremental and len(result[1]) <= 128 and len(result[2]) <= 32
+                and all(len(model) <= 128 for _, model in result[2])):
+            self.cache.metadata[path] = signature, result
+        return result
 
     def _scan_one_grok_legacy_v2(
         self, path: Path, observed: str, seen: set[str]
     ) -> tuple[list[UsageFact], SourceObservation | None, int]:
-        created, fork = self._grok_summary_date(path.parent)
         try:
             source, generation = self._registered("grok", path)
-            try:
-                fallback = self._grok_session_model(path.parent)
-            except (OSError, ValueError, RecursionError):
-                fallback = None
-            if fallback is None:
-                try:
-                    timeline = self._grok_timeline(path.parent)
-                    fallback = timeline[-1][1] if timeline else "grok-build"
-                except (ParserError, OSError, ValueError, OverflowError):
-                    fallback = "grok-build"
+            earliest, fallback, _ = self._grok_metadata(path)
             before = self.skipped_events
             read = UsageRead()
-            candidates = []
-            earliest = int(created) if fork and created is not None else None
+            candidates = self._resume(path, read, source.source_key, generation, fallback, earliest) or []
             for offset, obj in self._usage_rows(path, "grok", read):
                 params = obj.get("params")
                 params = params if isinstance(params, dict) else {}
@@ -1596,6 +1894,7 @@ class UsageScanner:
                     ))
                 except (ValueError, OverflowError, OSError):
                     self.skipped_events += 1
+            self._remember(path, read, candidates, len(candidates))
         except (ParserError, OSError) as exc:
             logger.warning("skipping unreadable Grok usage file (%s)", type(exc).__name__)
             return [], None, 1
@@ -1612,14 +1911,11 @@ class UsageScanner:
         self, path: Path, source: SourceObservation
     ) -> tuple[list[tuple[str, int, int, str]], int]:
         snapshots: list[tuple[float, int, int, str]] = []
-        mtime = path.stat().st_mtime
+        mtime = self._stat(path).st_mtime
         read = UsageRead()
         try:
-            fallback_model = self._grok_session_model(path.parent) or "grok-build"
-            try:
-                timeline = self._grok_timeline(path.parent)
-            except (ParserError, OSError):
-                timeline = []
+            _, fallback_model, timeline = self._grok_metadata(path)
+            snapshots = self._resume(path, read, fallback_model, timeline) or []
             for offset, obj in self._usage_rows(path, "grok", read):
                 params = obj.get("params") if isinstance(obj.get("params"), dict) else {}
                 meta = obj.get("_meta") if isinstance(obj.get("_meta"), dict) else params.get("_meta")
@@ -1634,6 +1930,7 @@ class UsageScanner:
                 direct_model = meta.get("model_id") or meta.get("modelId") or obj.get("model_id") or obj.get("modelId")
                 model = str(direct_model) if isinstance(direct_model, str) and direct_model else self._grok_model_at(epoch, timeline, fallback_model)
                 snapshots.append((epoch, offset, total, model))
+            self._remember(path, read, snapshots, len(snapshots) + len(timeline))
         except ParserError as error:
             _skip_source("grok", source, error)
             return [], 1
@@ -1641,7 +1938,8 @@ class UsageScanner:
         previous: int | None = None
         previous_offset = -1
         for epoch, offset, total, model in sorted(snapshots):
-            if any(previous_offset < gap < offset for gap in read.gaps):
+            gap = bisect_right(read.gaps, previous_offset)
+            if gap < len(read.gaps) and read.gaps[gap] < offset:
                 previous, previous_offset = total, offset
                 continue
             previous_offset = offset
@@ -1660,12 +1958,14 @@ class UsageScanner:
     ) -> tuple[SourceObservation, _GrokLegacyRead]:
         for _ in range(2):
             stat = path.stat()
+            # Ownership preflight and emission can see different versions.
+            self.stats[path] = stat
             source = _observation("grok", path, self.secret, stat=stat)
-            signature = _grok_file_signature(stat)
+            signature = _signature(stat)
             if cached is None or cached.signature != signature:
                 deltas, incomplete = self._read_grok_legacy_v1(path, source)
                 cached = _GrokLegacyRead(signature, deltas, incomplete)
-            if _grok_file_signature(path.stat()) == signature:
+            if _signature(path.stat()) == signature:
                 return source, cached
         raise OSError("Grok legacy source changed during read")
 
@@ -1736,7 +2036,7 @@ class UsageScanner:
             return {}, {}
 
         def source_key(path: Path) -> str:
-            return opaque_key(self.secret, "source", "grok", str(path.resolve()))
+            return opaque_key(self.secret, "source", "grok", str(self._resolved(path)))
 
         sessions = {
             path.parent.name: opaque_key(self.secret, "grok-v1-session", path.parent.name)
@@ -1866,7 +2166,7 @@ class UsageScanner:
 
         legacy_sessions_on_disk: set[str] = set()
         for path in all_legacy:
-            legacy_key = opaque_key(self.secret, "source", "grok", str(path.resolve()))
+            legacy_key = opaque_key(self.secret, "source", "grok", str(self._resolved(path)))
             if self.v2 and (
                 self._is_retired_v2_source(legacy_key)
                 or opaque_key(self.secret, "session", "grok", path.parent.name) in retired_sessions
@@ -1947,7 +2247,7 @@ class UsageScanner:
         active_legacy: list[Path] = []
         for path in all_legacy:
             sid = path.parent.name
-            legacy_key = opaque_key(self.secret, "source", "grok", str(path.resolve()))
+            legacy_key = opaque_key(self.secret, "source", "grok", str(self._resolved(path)))
             if self.v2 and (
                 self._is_retired_v2_source(legacy_key)
                 or opaque_key(self.secret, "session", "grok", sid) in retired_sessions
@@ -2193,13 +2493,10 @@ class UsageScanner:
 
     @staticmethod
     def _grok_model_at(epoch: float, timeline: list[tuple[float, str]], fallback: str) -> str:
-        current = None
-        for changed_at, model in timeline:
-            if changed_at <= epoch:
-                current = model
-            else:
-                break
-        return current or (timeline[0][1] if timeline else fallback)
+        if not timeline:
+            return fallback
+        index = bisect_right(timeline, epoch, key=lambda row: row[0])
+        return timeline[max(0, index - 1)][1]
 
     @staticmethod
     def _grok_session_model(directory: Path) -> str | None:

@@ -78,6 +78,7 @@ class Local:
             CREATE INDEX IF NOT EXISTS source_identity ON sources(identity);
             CREATE TABLE IF NOT EXISTS rollout_copies (source TEXT PRIMARY KEY, digest TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS locations (path_key TEXT PRIMARY KEY, source TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS locations_source ON locations(source);
             CREATE TABLE IF NOT EXISTS grok_source_sessions (
                 path_key TEXT PRIMARY KEY, session_key TEXT NOT NULL, legacy INTEGER NOT NULL
             );

@@ -759,7 +759,7 @@ class Writer:
                     config, getattr(self, "scan_secret", self.secret), plan.register, v2=True, rollout_copies=copies,
                     state_directory=Path(self.local.path).absolute().parent,
                     antigravity_cache=getattr(self, "antigravity_cache", None),
-                    scan_guard=guard,
+                    scan_guard=guard, scan_cache=getattr(self, "scan_cache", None),
                 )
                 result = scanner.scan(consume=consume) if consume is not None else scanner.scan()
                 task.set_result((result, plan))
@@ -849,6 +849,8 @@ class Writer:
             cutoff = max(floor, utc_hour(int(clock()) - 400 * 86400))
             skipped = result.skipped_events + self.local.ingest(
                 read(), cutoff, plan=sources_plan, sources=result.sources)
+        if getattr(self, "scan_cache", None) is not None and skipped == result.skipped_events:
+            self.scan_cache.acknowledge()
         sources = {HARNESSES[tool]: value for tool, value in result.statuses.items()}
         with self.local.db:
             self.local.set("sources", sources)
@@ -920,7 +922,7 @@ def normalize_handoff(local):
         local.db.executemany("DELETE FROM meta WHERE key = ?", ((key,) for key in old_keys))
 
 
-def run_cycle(local, *, stopping=lambda: False, marker_only=False, antigravity_cache=None, scan_guard=None):
+def run_cycle(local, *, stopping=lambda: False, marker_only=False, antigravity_cache=None, scan_guard=None, scan_cache=None):
     if local.get("status") not in STOPPED:
         try:
             normalize_handoff(local)
@@ -928,6 +930,7 @@ def run_cycle(local, *, stopping=lambda: False, marker_only=False, antigravity_c
             writer.stopping = stopping
             writer.antigravity_cache = antigravity_cache
             writer.scan_guard = scan_guard
+            writer.scan_cache = scan_cache
             state = writer.cycle(marker_only=marker_only)
         except RelayError as exc:
             state = "revoked" if exc.status == 401 else "relay_unreachable" if exc.status >= 500 else "relay_rejected"

@@ -1,0 +1,142 @@
+"""Synthetic regression checks for the long-lived scanner and its SQLite consumer."""
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from vibebar_probe import cli, scanner
+from vibebar_probe.state import ProbeState
+from vibebar_probe.v2.local import Local
+
+
+def line(kind, n):
+    return json.dumps({
+        "codex": {"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": n}}}},
+        "claude": {"type": "assistant", "message": {"usage": {"input_tokens": n}}},
+        "grok": {"params": {"_meta": {"eventId": f"turn-{n}", "totalTokens": n,
+                                      "agentTimestampMs": 1893499200000 + n * 1000},
+                             "update": {"sessionUpdate": "turn_completed", "usage": {"inputTokens": n}}}},
+    }[kind] | {"timestamp": "2030-01-01T12:00:00Z"}) + "\n"
+
+
+class IncrementalTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.home = self.root / "home"
+        self.config = SimpleNamespace(home_directory=str(self.home), codex_service_tier=None)
+        self.cache = scanner.ScanCache()
+        self.local = Local(self.root / "state.db")
+        self.addCleanup(self.local.db.close)
+        self.paths = {
+            "codex": self.home / ".codex/sessions/example.jsonl",
+            "claude": self.home / ".claude/projects/example.jsonl",
+            "grok": self.home / ".grok/sessions/example/updates.jsonl",
+        }
+        for kind, path in self.paths.items():
+            path.parent.mkdir(parents=True)
+            path.write_text(line(kind, 3))
+        self.summary = self.paths["grok"].with_name("summary.json")
+        self.summary.write_text('{"modelId":"grok-example"}')
+
+    def scan(self, *, commit=True, legacy=None):
+        plan = None if legacy else self.local.source_plan()
+        collect = scanner.UsageScanner(self.config, bytes(32), legacy.register_source if legacy else plan.register,
+                                       v2=not legacy, state_directory=self.root, scan_cache=self.cache)
+        facts = []
+        result = collect.scan(datetime(2030, 1, 1, tzinfo=timezone.utc), consume=facts.extend)
+        if commit:
+            if legacy:
+                legacy.record_facts(facts)
+            else:
+                self.local.ingest(facts, "", plan=plan, sources=result.sources)
+            self.cache.acknowledge()
+        return result, facts
+
+    def test_idle_opens_no_sources_and_preserves_ledger(self):
+        host = self.home / ".grok/agent-host/sessions/new/usage.json"
+        host.parent.mkdir(parents=True)
+        host.write_text(json.dumps({"sessionId": "new", "turns": [{"turnId": "example",
+                        "endedAt": "2030-01-01T12:00:00Z", "primaryModelId": "grok-build", "inputTokens": 9}]}))
+        first, facts = self.scan()
+        self.assertEqual(len(facts), 4)
+        with patch.object(scanner, "_open_regular", side_effect=AssertionError("unexpected read")):
+            second, facts = self.scan()
+        self.assertEqual(second.statuses, first.statuses)
+        self.assertEqual(facts, [])
+        self.assertEqual(self.local.db.execute("SELECT count(*) FROM events").fetchone()[0], 4)
+        host.write_text(host.read_text().replace("9}", "8}"))
+        _, facts = self.scan()
+        self.assertIn(8, [fact.input_tokens for fact in facts])
+
+    def test_append_only_decodes_suffix_and_keeps_prefix(self):
+        self.scan()
+        for kind, path in self.paths.items():
+            with path.open("a") as stream:
+                stream.write(line(kind, 7))
+        offsets = {}
+        original = scanner._usage_jsonl
+
+        def trace(path, markers, read, *args, **kwargs):
+            offsets[path] = read.start
+            yield from original(path, markers, read, *args, **kwargs)
+
+        with patch.object(scanner, "_usage_jsonl", trace), patch.object(
+            scanner.UsageScanner, "_grok_session_model", side_effect=AssertionError("metadata reread")
+        ):
+            _, facts = self.scan()
+        self.assertEqual(offsets, {path: len(line(kind, 3).encode()) for kind, path in self.paths.items()})
+        self.assertEqual([fact.input_tokens for fact in facts if fact.tool == "codex"], [3, 4])
+        self.assertEqual(self.local.db.execute("SELECT count(*) FROM events").fetchone()[0], 6)
+
+    def test_truncation_rotation_rewrite_and_regrowth(self):
+        self.scan()
+        path = self.paths["codex"]
+        for values in ([8], [2, 5], [4]):
+            path.write_text("".join(line("codex", n) for n in values))
+            _, facts = self.scan()
+            self.assertEqual(sum(f.input_tokens for f in facts), values[-1])
+        replacement = path.with_suffix(".tmp")
+        replacement.write_text(line("codex", 9))
+        replacement.replace(path)
+        _, facts = self.scan()
+        self.assertEqual([f.input_tokens for f in facts], [9])
+        path.rename(path.with_name("archive.jsonl"))
+        path.write_text(line("codex", 1))
+        _, facts = self.scan()
+        self.assertEqual(sorted(f.input_tokens for f in facts), [1, 9])
+
+    def test_retry_partial_line_and_metadata_invalidation(self):
+        self.scan(commit=False)
+        self.assertEqual(len(self.scan()[1]), 3)
+        self.summary.write_text('{"modelId":"grok-second"}')
+        self.assertEqual([f.model for f in self.scan()[1]], ["grok-second"])
+        path = self.paths["claude"]
+        with path.open("a") as stream:
+            stream.write(line("claude", 6).rstrip())
+        self.assertEqual(self.scan()[0].statuses["claude"], "error")
+        with patch.object(scanner, "_usage_jsonl", side_effect=AssertionError("partial prefix reread")):
+            self.assertEqual(self.scan()[0].statuses["claude"], "error")
+        with path.open("a") as stream:
+            stream.write("\n")
+        self.assertEqual(sorted(f.input_tokens for f in self.scan()[1]), [3, 6])
+
+    def test_legacy_append_and_idle(self):
+        with closing(ProbeState(self.root / "legacy.db")) as state:
+            self.assertEqual(len(self.scan(legacy=state)[1]), 3)
+            with patch.object(scanner, "_open_regular", side_effect=AssertionError("unexpected read")):
+                self.assertEqual(self.scan(legacy=state)[1], [])
+            with self.paths["grok"].open("a") as stream:
+                stream.write(line("grok", 9))
+            self.assertEqual([f.total_only_tokens for f in self.scan(legacy=state)[1]], [3, 6])
+
+    def test_daemon_waits_after_overrun(self):
+        self.assertEqual(cli._next_scan(10, 20, 60), 70)
+        for finish in (70, 220):
+            self.assertEqual(cli._next_scan(10, finish, 60) - finish, 60)
