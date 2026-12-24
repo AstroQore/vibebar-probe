@@ -111,6 +111,10 @@ class ProbeState:
             self.connection.execute(
                 "INSERT OR IGNORE INTO metadata(key, value) VALUES('next_sequence', '1')"
             )
+            self.connection.execute(
+                "INSERT OR IGNORE INTO metadata(key, value) VALUES('ledger_id', lower(hex(randomblob(16))))"
+            )
+            self.ledger_id = self._metadata("ledger_id", "")
             # Earlier builds could pin a session before recording its usage.
             columns = self.connection.execute("PRAGMA table_info(grok_v1_sessions)")
             if not any(column["name"] == "fact_backed" for column in columns):

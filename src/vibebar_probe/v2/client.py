@@ -845,10 +845,12 @@ class Writer:
         directory = validate_state_directory(Path(self.local.path).absolute().parent,
                                              Path(config.home_directory).resolve())
         with usage_spool(directory) as (store, read):
-            result, sources_plan = self.scan(config, allow_heartbeat=relay_error is None, consume=store)
-            store(result.facts)
             floor = max((plan or {}).get("hour", ""), self.local.get("migration_usage_floor") or "")
             cutoff = max(floor, utc_hour(int(clock()) - 400 * 86400))
+            if getattr(self, "scan_cache", None) is not None:
+                self.scan_cache.set_cutoff(cutoff)
+            result, sources_plan = self.scan(config, allow_heartbeat=relay_error is None, consume=store)
+            store(result.facts)
             skipped = result.skipped_events + self.local.ingest(
                 read(), cutoff, plan=sources_plan, sources=result.sources)
         if getattr(self, "scan_cache", None) is not None and skipped == result.skipped_events:

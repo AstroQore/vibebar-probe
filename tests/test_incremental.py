@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from vibebar_probe import cli, scanner
 from vibebar_probe.state import ProbeState
+from vibebar_probe.v2 import client
 from vibebar_probe.v2.client import Writer
 from vibebar_probe.v2.local import Local
 
@@ -141,10 +142,9 @@ class IncrementalTests(unittest.TestCase):
         with patch.object(scanner, "_prefix_hash", concurrent_append):
             result, facts = self.scan()
         self.assertEqual(result.statuses["claude"], "ok")
-        self.assertEqual(sorted(f.input_tokens for f in facts), [3, 7])
-        with patch.object(scanner, "_prefix_hash", wraps=original) as check:
-            self.assertEqual(sorted(f.input_tokens for f in self.scan()[1]), [3, 7, 9])
-            check.assert_called_once()
+        self.assertEqual(sorted(f.input_tokens for f in facts), [3, 7, 9])
+        # The next inventory sees the additional append, already parsed in full.
+        self.assertEqual(sorted(f.input_tokens for f in self.scan()[1]), [3, 7, 9])
 
         def concurrent_truncate(*args):
             path.write_text(line("claude", 2))
@@ -239,3 +239,219 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(cli._next_scan(10, 20, 60), 70)
         for finish in (70, 220):
             self.assertEqual(cli._next_scan(10, finish, 60) - finish, 60)
+
+    def test_rewrite_after_prefix_hash(self):
+        path = self.paths["claude"]
+        self.scan()
+        with path.open("a") as stream:
+            stream.write(line("claude", 7))
+        original = scanner._prefix_hash
+
+        def rewrite(*args):
+            digest = original(*args)
+            path.write_text("".join(line("claude", n) for n in (8, 7, 9)))
+            return digest
+
+        with patch.object(scanner, "_prefix_hash", rewrite):
+            result, facts = self.scan()
+        self.assertEqual(result.statuses["claude"], "ok")
+        self.assertEqual(sorted(f.input_tokens for f in facts), [7, 8, 9])
+
+    def test_rewrite_during_suffix_read(self):
+        path = self.paths["claude"]
+        self.scan()
+        with path.open("a") as stream:
+            stream.write(line("claude", 7))
+        original = scanner._usage_jsonl
+
+        def rewrite(path, markers, read, *args, **kwargs):
+            yield from original(path, markers, read, *args, **kwargs)
+            if read.start:
+                path.write_text(line("claude", 8))
+
+        with patch.object(scanner, "_usage_jsonl", rewrite):
+            result, facts = self.scan()
+        self.assertEqual(result.statuses["claude"], "ok")
+        self.assertEqual([f.input_tokens for f in facts], [8])
+
+    def test_grok_failed_inventory_refreshes_metadata(self):
+        original = scanner._inventory
+
+        def fail(home, tool, state, guard, stats, directories):
+            if tool == "grok":
+                path = self.paths[tool]
+                stats[path] = path.stat()
+                raise OSError("synthetic inventory failure")
+            return original(home, tool, state, guard, stats, directories)
+
+        with patch.object(scanner, "_inventory", fail):
+            for model in ("first", "second", "third"):
+                self.summary.write_text(json.dumps({"modelId": model}))
+                _, facts = self.scan()
+                self.assertEqual([f.model for f in facts if f.tool == "grok"], [model])
+
+    def test_large_directory_over_budget(self):
+        self.cache = scanner.ScanCache(max_bytes=16 * 1024, index_bytes=1024)
+        directory = self.paths["claude"].parent
+        files = [directory / f"session-{n:04}.jsonl" for n in range(1200)]
+        for n, path in enumerate(files):
+            path.write_text(line("claude", 3))
+            os.utime(path, (1900000000 + n,) * 2)
+        self.scan()
+        self.assertLess(len(self.cache.entries), len(files))
+        self.assertIn(files[-1], self.cache.entries)
+        self.assertNotIn(files[0], self.cache.entries)
+        self.assertTrue(self.cache.committed["claude"][-1].stream._rolled)
+        for target in (files[-1], files[0]):
+            with target.open("a") as stream:
+                stream.write(line("claude", 8))
+            with patch.object(scanner, "_open_regular", wraps=scanner._open_regular) as opened:
+                result, facts = self.scan()
+            self.assertEqual({c.args[0] for c in opened.call_args_list}, {target})
+            self.assertEqual(len(result.sources), 1)
+            self.assertEqual(sorted(f.input_tokens for f in facts), [3, 8])
+            self.assertLessEqual(self.cache.bytes, self.cache.max_bytes)
+        self.assertEqual(self.local.db.execute("SELECT count(*) FROM events").fetchone()[0], len(files) + 5)
+
+    def test_grok_large_models_charged_by_bytes(self):
+        self.cache = scanner.ScanCache(max_bytes=64 * 1024)
+        path = self.paths["grok"]
+        row = json.loads(line("grok", 3))
+        row["params"]["_meta"]["modelId"] = "m" * (128 * 1024)
+        path.write_text((json.dumps(row) + "\n") * 2)
+        with closing(ProbeState(self.root / "legacy.db")) as state:
+            self.scan(legacy=state)
+            self.assertNotIn(path, self.cache.entries)
+            self.assertLessEqual(self.cache.bytes, self.cache.max_bytes)
+
+    def test_partial_and_bad_rows_are_idle_until_changed(self):
+        self.cache = scanner.ScanCache(max_bytes=1)
+        path = self.paths["claude"]
+        for n in range(49):
+            path.with_name(f"other-{n}.jsonl").write_text(line("claude", 4))
+        for bad in ("{", "{bad}\n"):
+            path.write_text(line("claude", 3) + bad)
+            first, _ = self.scan()
+            self.assertEqual(first.statuses["claude"], "error")
+            with patch.object(scanner, "_open_regular", side_effect=AssertionError("idle read")):
+                second, facts = self.scan()
+            self.assertEqual(second.statuses, first.statuses)
+            self.assertEqual(second.incomplete_sources, first.incomplete_sources)
+            self.assertEqual(second.skipped_events, first.skipped_events)
+            self.assertEqual(facts, [])
+            sibling = path.with_name("other-0.jsonl")
+            with sibling.open("a") as stream:
+                stream.write(line("claude", 7))
+            with patch.object(scanner, "_open_regular", wraps=scanner._open_regular) as opened:
+                result, facts = self.scan()
+            self.assertEqual(result.statuses["claude"], "error")
+            self.assertEqual({c.args[0] for c in opened.call_args_list}, {sibling})
+            self.assertTrue(all(f.input_tokens != 3 for f in facts))
+        path.write_text(line("claude", 5))
+        self.assertEqual(self.scan()[0].statuses["claude"], "ok")
+
+    def test_evicted_claude_duplicate_promoted(self):
+        self.cache = scanner.ScanCache(max_bytes=1)
+        path = self.paths["claude"]
+        other = path.with_name("other.jsonl")
+        for source, value in ((path, 4), (other, 8)):
+            row = json.loads(line("claude", value))
+            row["message"]["id"] = "example"
+            row.update(requestId="same", isSidechain=source == other)
+            source.write_text(json.dumps(row) + "\n")
+        _, facts = self.scan()
+        self.assertEqual([f.input_tokens for f in facts if f.tool == "claude"], [4])
+        path.unlink()
+        with patch.object(scanner, "_open_regular", side_effect=AssertionError("unchanged duplicate")):
+            _, facts = self.scan()
+        self.assertEqual([f.input_tokens for f in facts], [8])
+
+    def test_daemon_near_overrun_and_stop(self):
+        args = SimpleNamespace(command="run", config=str(self.root / "missing"), state=str(self.root / "db"),
+                               home_directory=str(self.home))
+        now, starts, handlers, sleeps = [0.0], [], {}, []
+
+        def cycle(_):
+            starts.append(now[0])
+            now[0] += 59.9
+            return self.root
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+            if len(starts) == 2:
+                handlers[cli.signal.SIGTERM](None, None)
+            self.assertLess(len(sleeps), 100)
+
+        with patch.object(cli.signal, "signal", handlers.__setitem__), patch.object(
+            cli, "_checked_state_directory", cycle
+        ), patch.object(cli.time, "monotonic", lambda: now[0]), patch.object(
+            cli.time, "sleep", sleep
+        ), patch.object(cli.ScanGuard, "request_stop") as stop, patch("builtins.print"):
+            cli._run(args, self.root / "missing.v2")
+        self.assertEqual(len(starts), 2)
+        self.assertAlmostEqual(starts[1], 119.8)
+        self.assertLessEqual(max(sleeps), 1)
+        self.assertEqual(len(sleeps), 61)
+        self.assertEqual(stop.call_count, 2)  # handler and finish_stop
+
+    def test_legacy_recreated_or_replaced_database(self):
+        path = self.root / "legacy.db"
+        for action in ("initial", "delete", "replace"):
+            if action == "delete":
+                path.unlink()
+            if action == "replace":
+                fresh = self.root / "fresh.db"
+                ProbeState(fresh).close()
+                fresh.replace(path)
+            with closing(ProbeState(path)) as state:
+                self.assertEqual(len(self.scan(legacy=state)[1]), 3)
+                self.assertEqual(state.connection.execute("SELECT count(*) FROM operations").fetchone()[0], 3)
+            with closing(ProbeState(path)) as state:
+                self.assertEqual(self.scan(legacy=state)[1], [])
+
+    def test_writer_cutoff_rollback_restores_events(self):
+        writer = Writer.__new__(Writer)
+        writer.local, writer.scan_cache = self.local, self.cache
+        writer.identity = {"settings": dict(vars(self.config), prior=False)}
+        writer.secret, writer.device = bytes(32), "synthetic"
+        writer.stopping = lambda: False
+        writer.sync = lambda: None
+        writer.service_heartbeat = lambda *a, **kw: True
+        writer.retry_usage = lambda: False
+        for days, expected in ((0, 3), (402, 0), (0, 3)):
+            with patch.object(client, "clock", return_value=1893499200 + days * 86400):
+                writer.cycle()
+            self.assertEqual(self.local.db.execute("SELECT count(*) FROM events").fetchone()[0], expected)
+
+    def test_evicted_siblings_and_unacknowledged_append(self):
+        self.cache = scanner.ScanCache(max_bytes=1, index_bytes=1)
+        for tool, path in self.paths.items():
+            sibling = path.with_name("other.jsonl")
+            if tool == "grok":
+                sibling = path.parent.parent / "other/updates.jsonl"
+                sibling.parent.mkdir()
+            sibling.write_text(line(tool, 2))
+        self.scan()
+        for tool, path in self.paths.items():
+            with path.open("a") as stream:
+                stream.write(line(tool, 8))
+        for commit in (False, True):
+            with patch.object(scanner, "_usage_jsonl", wraps=scanner._usage_jsonl) as reads:
+                result, facts = self.scan(commit=commit)
+            touched = {call.args[0] for call in reads.call_args_list}
+            if not commit:
+                self.assertEqual(touched, set(self.paths.values()))
+                self.assertEqual(len(facts), 6)
+            self.assertNotIn("error", result.statuses.values())
+        self.assertEqual(self.local.db.execute("SELECT count(*) FROM events").fetchone()[0], 9)
+        self.assertEqual(self.scan()[1], [])
+
+    def test_transient_open_failure_is_retried(self):
+        path = self.paths["claude"]
+        original = scanner._open_regular
+        with patch.object(scanner, "_open_regular", lambda p: None if p == path else original(p)):
+            self.assertEqual(self.scan()[0].statuses["claude"], "error")
+        result, facts = self.scan()
+        self.assertEqual(result.statuses["claude"], "ok")
+        self.assertEqual([f.input_tokens for f in facts], [3])

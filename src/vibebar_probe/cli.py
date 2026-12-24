@@ -147,8 +147,10 @@ def _prepare_directories(args: argparse.Namespace, *names: str) -> None:
 
 
 def _next_scan(started, finished, interval):
-    # An overrun must not turn the daemon into a continuous rescan loop.
-    return started + interval if finished < started + interval else finished + interval
+    # Keep normal cadence for short scans. Near saturation, allow at
+    # least as much rest as work, capped at one full interval.
+    rest = min(interval, finished - started)
+    return max(started + interval, finished + rest)
 
 
 def _cycle(
